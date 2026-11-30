@@ -39,7 +39,7 @@ except Exception:  # pragma: no cover
     keyboard = None
 
 APP_NAME = "EasyShot"
-APP_VERSION = "0.4.1"
+APP_VERSION = "0.5"
 
 # ---------------------------------------------------------------- DPI
 # Координаты должны быть физическими пикселями экрана.
@@ -220,6 +220,9 @@ DEFAULT_CONFIG = {
     # Зоны внутри 3D-окна, которые закрашиваются чёрным (кнопки ориентации, голова, надпись «3D»)
     "mask_rects": [[905, 1000, 1210, 1036], [1830, 920, 1910, 1010], [196, 104, 315, 124]],
     "autocrop": True,
+    "hide_cross": True,            # перед снимком убирать крестик в центре 3D (клавиша «пробел»)
+    "ensure_grid": True,           # перед снимком включать сетку, если её нет
+    "grid_button": [670, 75],      # кнопка сетки на панели инструментов (лицо в сетке)
     "crop_padding": 30,
     "wait_stable": True,           # ждать, пока картинка перестанет меняться
     "speed": 1.0,                  # множитель всех пауз
@@ -399,6 +402,43 @@ def make_snapshot(cfg):
     return img
 
 
+def has_cross(img, run=18):
+    """Крестик в центре 3D: голубая горизонтальная линия (~122,140,160)."""
+    px = img.load()
+    w, h = img.size
+    for y in range(0, h, 2):
+        c = 0
+        for x in range(w):
+            r, g, b = px[x, y]
+            if b > 90 and b - r > 25 and b >= g + 8:
+                c += 1
+                if c >= run:
+                    return True
+            else:
+                c = 0
+    return False
+
+
+def grid_score(img):
+    """Доля серых точек сетки в полосе фона слева от черепа."""
+    px = img.load()
+    w, h = img.size
+    n = t = 0
+    for y in range(0, h, 2):
+        for x in range(0, w, 2):
+            r, g, b = px[x, y]
+            t += 1
+            mx = max(r, g, b)
+            if mx - min(r, g, b) < 14 and 35 < mx < 150:
+                n += 1
+    return n / max(t, 1)
+
+
+def grid_strip(cfg):
+    l, t, r, b = cfg["view_rect"]
+    return [l + 4, t + 26, min(r, l + 364), b - 90]
+
+
 def wait_stable(cfg, stop_event, timeout=8.0):
     """Ждём, пока 3D-рендер «успокоится» (две подряд одинаковые картинки)."""
     rect = cfg["view_rect"]
@@ -515,9 +555,34 @@ class Runner:
         a = self.cfg["curve_axis"]
         return round(a["x1"] + (hu - a["hu1"]) * (a["x2"] - a["x1"]) / (a["hu2"] - a["hu1"]))
 
+    def check_view(self):
+        """Сетка включена, крестика нет."""
+        rect = self.cfg["view_rect"]
+        if self.cfg.get("ensure_grid", True):
+            for attempt in range(2):
+                if grid_score(grab(grid_strip(self.cfg))) >= 0.004:
+                    break
+                self.log("  сетки нет — включаю")
+                gx, gy = self.cfg.get("grid_button", [670, 75])
+                pyautogui.click(gx, gy)
+                self.sleep(1.2)
+            else:
+                self.log("  ВНИМАНИЕ: сетку включить не удалось — проверьте кнопку сетки в «Настройках»")
+        if self.cfg.get("hide_cross", True):
+            for attempt in range(2):
+                if not has_cross(grab([rect[0], rect[1] + 26, rect[2], rect[3] - 40])):
+                    break
+                self.log("  вижу крестик — нажимаю пробел")
+                pyautogui.hotkey("space")
+                self.sleep(1.0)
+            else:
+                self.log("  ВНИМАНИЕ: крестик не убрался")
+
     def snap(self):
         if self.cfg.get("wait_stable", True):
             wait_stable(self.cfg, self.stop)
+        pyautogui.moveTo(self.cfg["view_rect"][0] + 5, self.cfg["view_rect"][3] - 5)
+        self.check_view()
         # убираем курсор из кадра
         pyautogui.moveTo(self.cfg["view_rect"][0] + 5, self.cfg["view_rect"][3] - 5)
         time.sleep(0.3)
@@ -994,6 +1059,9 @@ class App:
         self.v_min = tk.BooleanVar(value=self.cfg["minimize_during_run"])
         self.v_title = tk.StringVar(value=self.cfg["window_title"])
         self.v_rect = tk.StringVar(value=", ".join(map(str, self.cfg["view_rect"])))
+        self.v_cross = tk.BooleanVar(value=self.cfg.get("hide_cross", True))
+        self.v_grid = tk.BooleanVar(value=self.cfg.get("ensure_grid", True))
+        self.v_gridbtn = tk.StringVar(value=", ".join(map(str, self.cfg.get("grid_button", [670, 75]))))
 
         r = 0
         ttk.Label(g, text="Корневая папка:").grid(row=r, column=0, sticky="e", pady=3)
@@ -1047,6 +1115,13 @@ class App:
         ttk.Label(g, text="Заголовок окна 3D-программы:").grid(row=r, column=0, sticky="e", pady=3)
         ttk.Entry(g, textvariable=self.v_title, width=20).grid(row=r, column=1, sticky="w")
         r += 1
+        ttk.Checkbutton(g, text="Перед снимком убирать крестик (пробел)", variable=self.v_cross).grid(
+            row=r, column=1, sticky="w")
+        r += 1
+        ttk.Checkbutton(g, text="Перед снимком включать сетку, кнопка X, Y:", variable=self.v_grid).grid(
+            row=r, column=0, sticky="e")
+        ttk.Entry(g, textvariable=self.v_gridbtn, width=12).grid(row=r, column=1, sticky="w")
+        r += 1
         ttk.Label(g, text="Область 3D-окна (лев, верх, прав, низ):").grid(row=r, column=0, sticky="e", pady=3)
         ttk.Entry(g, textvariable=self.v_rect, width=24).grid(row=r, column=1, sticky="w")
         ttk.Button(g, text="Пробный снимок", command=self.preview_snap).grid(row=r, column=2, padx=4)
@@ -1082,6 +1157,14 @@ class App:
             rect = [int(x) for x in re.split(r"[,\s]+", self.v_rect.get().strip()) if x]
             if len(rect) == 4:
                 c["view_rect"] = rect
+        except ValueError:
+            pass
+        c["hide_cross"] = bool(self.v_cross.get())
+        c["ensure_grid"] = bool(self.v_grid.get())
+        try:
+            gb = [int(x) for x in re.split(r"[,\s]+", self.v_gridbtn.get().strip()) if x]
+            if len(gb) == 2:
+                c["grid_button"] = gb
         except ValueError:
             pass
         save_config(c)
