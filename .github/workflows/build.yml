@@ -1,5 +1,7 @@
 name: build-exe
 on: [push, workflow_dispatch]
+permissions:
+  contents: write
 jobs:
   build:
     runs-on: windows-latest
@@ -14,3 +16,10 @@ jobs:
         with:
           name: EasyShot
           path: dist/EasyShot.exe
+      - name: Publish release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="build-${GITHUB_RUN_NUMBER}"
+          gh release create "$TAG" dist/EasyShot.exe --title "EasyShot (сборка ${GITHUB_RUN_NUMBER})" --notes "Автосборка EasyShot.exe" --latest
