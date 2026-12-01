@@ -39,7 +39,7 @@ except Exception:  # pragma: no cover
     keyboard = None
 
 APP_NAME = "EasyShot"
-APP_VERSION = "0.6"
+APP_VERSION = "0.7"
 
 # ---------------------------------------------------------------- DPI
 # Координаты должны быть физическими пикселями экрана.
@@ -542,8 +542,9 @@ class Stopped(Exception):
 
 
 class Runner:
-    def __init__(self, cfg, folder, start_num, log, stop_event, patient_dir=None, overwrite=False):
+    def __init__(self, cfg, folder, start_num, log, stop_event, patient_dir=None, overwrite=False, ui=None):
         self.cfg = cfg
+        self.ui = ui  # окно программы: показывает ход работы (на саму съёмку не влияет)
         self.overwrite = overwrite
         self.vars = patient_vars(patient_dir, cfg)
         self.folder = folder
@@ -563,13 +564,23 @@ class Runner:
         a = self.cfg["curve_axis"]
         return round(a["x1"] + (hu - a["hu1"]) * (a["x2"] - a["x1"]) / (a["hu2"] - a["hu1"]))
 
+    def notify(self, name, *args):
+        if self.ui is not None:
+            try:
+                getattr(self.ui, name)(*args)
+            except Exception:
+                pass
+
     def check_view(self):
         """Сетка включена, крестика нет."""
         self.log("  проверка: сетка и крестик")
         rect = self.cfg["view_rect"]
+        grid_ok = cross_ok = None
         if self.cfg.get("ensure_grid", True):
+            grid_ok = False
             for attempt in range(2):
                 if grid_score(grab(grid_strip(self.cfg))) >= 0.004:
+                    grid_ok = True
                     break
                 self.log("  сетки нет — включаю")
                 gx, gy = self.cfg.get("grid_button", [670, 75])
@@ -578,14 +589,17 @@ class Runner:
             else:
                 self.log("  ВНИМАНИЕ: сетку включить не удалось — проверьте кнопку сетки в «Настройках»")
         if self.cfg.get("hide_cross", True):
+            cross_ok = False
             for attempt in range(2):
                 if not has_cross(grab([rect[0], rect[1] + 26, rect[2], rect[3] - 40])):
+                    cross_ok = True
                     break
                 self.log("  вижу крестик — нажимаю пробел")
                 pyautogui.hotkey("space")
                 self.sleep(1.0)
             else:
                 self.log("  ВНИМАНИЕ: крестик не убрался")
+        self.notify("on_check", grid_ok, cross_ok)
 
     def snap(self):
         if self.cfg.get("wait_stable", True):
@@ -610,6 +624,7 @@ class Runner:
         self.log(f"  сохранено: {path}  ({img.width}×{img.height})")
         self.saved.append(path)
         self.num += 1
+        self.notify("on_saved", path)
 
     def run_step(self, st):
         t = st["type"]
@@ -638,6 +653,7 @@ class Runner:
                 std = (sum((v - mean) ** 2 for v in px) / len(px)) ** 0.5
                 if std > 25:
                     wait_stable(self.cfg, self.stop)
+                    self.notify("on_loaded")
                     break
                 if time.time() - t0 > float(st.get("timeout", 180)):
                     raise RuntimeError("Снимок пациента так и не загрузился.")
@@ -697,6 +713,7 @@ class Runner:
             if self.stop.is_set():
                 raise Stopped()
             self.log(f"[{i}] {st['name']}")
+            self.notify("on_step", st)
             self.run_step(st)
 
 
@@ -720,6 +737,168 @@ STEP_TYPES = {
 }
 
 
+# ---------------------------------------------------------------- тёмная тема главного окна
+
+C = {
+    "bg": "#141820", "side": "#10141b", "panel": "#1a202a", "line": "#2a3340", "card": "#0b0e13",
+    "text": "#d7dce4", "dim": "#7d8794", "white": "#ffffff", "blue": "#2f7de1", "blue2": "#3b8cf0",
+    "link": "#5fb0ff", "cur": "#1b2a3d", "curline": "#2c5a8c",
+    "ok_bg": "#173b2a", "ok": "#5fd69a", "run_bg": "#16365a", "run": "#69b4ff",
+    "wait_bg": "#232a34", "wait": "#8a95a3", "err_bg": "#40201f", "err": "#ff8c80",
+    "chip_bg": "#152218", "chip_line": "#23402c", "chip": "#7fdca6",
+    "red": "#b3261e",
+}
+FONT = "Segoe UI" if sys.platform == "win32" else "DejaVu Sans"
+MONO = "Consolas" if sys.platform == "win32" else "DejaVu Sans Mono"
+DATE_RE = re.compile(r"\s*(\d{1,2}[.\-]\d{1,2}[.\-]\d{2,4})\s*$")
+
+try:
+    from PIL import ImageTk
+except Exception:  # pragma: no cover
+    ImageTk = None
+
+
+def split_name(folder_name):
+    m = DATE_RE.search(folder_name)
+    if m:
+        return folder_name[:m.start()].strip(), m.group(1)
+    return folder_name, ""
+
+
+def snap_titles(cfg):
+    """Подписи снимков из названий шагов «СНИМОК: …»."""
+    out = []
+    for st in cfg.get("steps", []):
+        if st.get("on", True) and st.get("type") == "snap":
+            n = st.get("name", "")
+            n = n.split(":", 1)[1].strip() if ":" in n else n
+            out.append(n[:1].upper() + n[1:])
+    return out
+
+
+class PatientList(tk.Frame):
+    """Список пациентов с галочками (клик — выбрать/снять)."""
+
+    def __init__(self, master, on_change, on_open, on_preview):
+        super().__init__(master, bg=C["side"])
+        self.on_change, self.on_open, self.on_preview = on_change, on_open, on_preview
+        self.canvas = tk.Canvas(self, bg=C["side"], highlightthickness=0, bd=0)
+        self.sb = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
+        self.inner = tk.Frame(self.canvas, bg=C["side"])
+        self.win = self.canvas.create_window(0, 0, window=self.inner, anchor="nw")
+        self.canvas.configure(yscrollcommand=self.sb.set)
+        self.canvas.pack(side="left", fill="both", expand=True)
+        self.sb.pack(side="right", fill="y")
+        self.inner.bind("<Configure>", lambda e: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
+        self.canvas.bind("<Configure>", lambda e: self.canvas.itemconfigure(self.win, width=e.width))
+        self.canvas.bind("<Enter>", lambda e: self.canvas.bind_all("<MouseWheel>", self._wheel))
+        self.canvas.bind("<Leave>", lambda e: self.canvas.unbind_all("<MouseWheel>"))
+        self.order, self.rows, self.sel, self.current = [], {}, set(), None
+
+    def _wheel(self, e):
+        self.canvas.yview_scroll(int(-e.delta / 120), "units")
+
+    # совместимость со старым списком
+    def get_children(self):
+        return list(self.order)
+
+    def selection(self):
+        return [p for p in self.order if p in self.sel]
+
+    def selection_set(self, items):
+        self.sel = set(i for i in items if i in self.rows)
+        self._paint_all()
+        self.on_change()
+
+    def exists(self, p):
+        return p in self.rows
+
+    def fill(self, items):
+        """items: [(path, name, sub, badge_kind, badge_text)]"""
+        for w in self.inner.winfo_children():
+            w.destroy()
+        self.order, self.rows = [], {}
+        for path, name, sub, kind, btxt in items:
+            self._add(path, name, sub, kind, btxt)
+        self.sel &= set(self.order)
+        self._paint_all()
+        self.canvas.yview_moveto(0)
+
+    def _add(self, path, name, sub, kind, btxt):
+        r = tk.Frame(self.inner, bg=C["side"], highlightthickness=1, highlightbackground=C["side"], cursor="hand2")
+        r.pack(fill="x", padx=2, pady=2)
+        chk = tk.Label(r, text="", width=2, font=(FONT, 9, "bold"), fg=C["white"], bg=C["side"],
+                       highlightthickness=1, highlightbackground="#3a4452")
+        chk.pack(side="left", padx=(10, 10), pady=10)
+        mid = tk.Frame(r, bg=C["side"])
+        mid.pack(side="left", fill="x", expand=True, pady=6)
+        l1 = tk.Label(mid, text=name, font=(FONT, 10, "bold"), fg=C["text"], bg=C["side"], anchor="w")
+        l1.pack(fill="x")
+        l2 = tk.Label(mid, text=sub, font=(FONT, 9), fg=C["dim"], bg=C["side"], anchor="w")
+        l2.pack(fill="x")
+        badge = tk.Label(r, text=btxt, font=(FONT, 9), padx=8, pady=1)
+        badge.pack(side="right", padx=10)
+        self.rows[path] = {"frame": r, "chk": chk, "parts": [r, mid, l1, l2], "badge": badge, "kind": kind}
+        self.order.append(path)
+        self.set_badge(path, kind, btxt)
+        for w in (r, chk, mid, l1, l2, badge):
+            w.bind("<Button-1>", lambda e, p=path: self._click(p))
+            w.bind("<Double-1>", lambda e, p=path: self.on_open(p))
+
+    def _click(self, p):
+        if p in self.sel:
+            self.sel.discard(p)
+        else:
+            self.sel.add(p)
+        self._paint(p)
+        self.on_change()
+        self.on_preview(p)
+
+    def set_badge(self, p, kind, text):
+        row = self.rows.get(p)
+        if not row:
+            return
+        row["kind"] = kind
+        fg, bg = {"ok": (C["ok"], C["ok_bg"]), "run": (C["run"], C["run_bg"]),
+                  "err": (C["err"], C["err_bg"])}.get(kind, (C["wait"], C["wait_bg"]))
+        row["badge"].configure(text=text, fg=fg, bg=bg)
+
+    def set_current(self, p):
+        old, self.current = self.current, p
+        for q in (old, p):
+            if q in self.rows:
+                self._paint(q)
+        if p in self.rows:
+            self.update_idletasks()
+            y = self.rows[p]["frame"].winfo_y()
+            h = max(1, self.inner.winfo_height())
+            self.canvas.yview_moveto(max(0, (y - 80) / h))
+
+    def _paint(self, p):
+        row = self.rows[p]
+        bg = C["cur"] if p == self.current else C["side"]
+        for w in row["parts"]:
+            w.configure(bg=bg)
+        row["frame"].configure(highlightbackground=C["curline"] if p == self.current else C["side"])
+        on = p in self.sel
+        row["chk"].configure(text="✓" if on else "", bg=C["blue"] if on else bg,
+                             highlightbackground=C["blue"] if on else "#3a4452")
+
+    def _paint_all(self):
+        for p in self.order:
+            self._paint(p)
+
+
+def dark_button(parent, text, cmd, primary=False, big=False):
+    bg = C["blue"] if primary else "#1c232e"
+    b = tk.Button(parent, text=text, command=cmd, relief="flat", bd=0, cursor="hand2",
+                  bg=bg, fg=C["white"] if primary else C["text"], activebackground=C["blue2"] if primary else "#263040",
+                  activeforeground=C["white"], font=(FONT, 12 if big else 9, "bold" if primary else "normal"),
+                  padx=8, pady=12 if big else 7, highlightthickness=0 if primary else 1,
+                  highlightbackground=C["line"])
+    return b
+
+
 class App:
     def __init__(self):
         self.cfg = load_config()
@@ -729,20 +908,31 @@ class App:
         self.patient_answer = None
         self.waiting_patient = False
         self.prompt_win = None
+        self.thumbs = []
+        self.run_state = None
+        self.batch_avg = None
 
         self.root = tk.Tk()
         self.root.title(f"{APP_NAME} {APP_VERSION} — снимки КПКТ для Ez3D-i")
-        self.root.geometry("980x720")
-        self.root.minsize(860, 600)
+        self.root.geometry("1180x780")
+        self.root.minsize(1020, 680)
+        self.root.configure(bg=C["bg"])
+        st = ttk.Style(self.root)
+        st.configure("Dark.Vertical.TScrollbar", background="#1c232e", troughcolor=C["side"])
 
-        nb = ttk.Notebook(self.root)
+        # «Сценарий» и «Настройки» — в отдельном окне (кнопка ⚙)
+        self.settings_win = tk.Toplevel(self.root)
+        self.settings_win.title(f"{APP_NAME} — сценарий и настройки")
+        self.settings_win.geometry("980x720")
+        self.settings_win.withdraw()
+        self.settings_win.protocol("WM_DELETE_WINDOW", self.hide_settings)
+        nb = ttk.Notebook(self.settings_win)
         nb.pack(fill="both", expand=True, padx=6, pady=6)
-        self.tab_main = ttk.Frame(nb)
         self.tab_steps = ttk.Frame(nb)
         self.tab_settings = ttk.Frame(nb)
-        nb.add(self.tab_main, text="Пациенты и запуск")
         nb.add(self.tab_steps, text="Сценарий (шаги)")
         nb.add(self.tab_settings, text="Настройки")
+        self.settings_nb = nb
 
         self.build_main()
         self.build_steps()
@@ -751,67 +941,305 @@ class App:
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.check_screen()
 
-    # ---------- вкладка «Пациенты»
+    def show_settings(self):
+        self.settings_win.deiconify()
+        self.settings_win.lift()
+
+    def hide_settings(self):
+        self.save_settings(quiet=True)
+        self.settings_win.withdraw()
+        self.refresh_patients()
+
+    # ---------- главное окно
     def build_main(self):
-        f = self.tab_main
-        top = ttk.Frame(f)
-        top.pack(fill="x", padx=8, pady=6)
-        ttk.Label(top, text="Папка с пациентами:").pack(side="left")
+        root = self.root
+        side = tk.Frame(root, bg=C["side"], width=360)
+        side.pack(side="left", fill="y")
+        side.pack_propagate(False)
+        tk.Frame(root, bg="#222a35", width=1).pack(side="left", fill="y")
+        content = tk.Frame(root, bg=C["bg"])
+        content.pack(side="left", fill="both", expand=True)
+
+        # --- папка
+        pf = tk.Frame(side, bg=C["panel"], highlightthickness=1, highlightbackground=C["line"])
+        pf.pack(fill="x", padx=16, pady=(16, 8))
         self.v_root_main = tk.StringVar(value=self.cfg["root_folder"])
-        ttk.Entry(top, textvariable=self.v_root_main, width=55).pack(side="left", padx=4)
-        ttk.Button(top, text="Обзор…", command=self.browse_root_main).pack(side="left")
-        ttk.Button(top, text="⟳ Обновить", command=self.refresh_patients).pack(side="left", padx=4)
-        ttk.Label(top, text="Поиск:").pack(side="left", padx=(12, 2))
+        e = tk.Entry(pf, textvariable=self.v_root_main, bg=C["panel"], fg=C["text"], insertbackground=C["text"],
+                     relief="flat", font=(FONT, 10), highlightthickness=0)
+        e.pack(side="left", fill="x", expand=True, padx=(10, 4), pady=8)
+        e.bind("<Return>", lambda ev: self.refresh_patients())
+        lk = tk.Label(pf, text="Обзор…", fg=C["link"], bg=C["panel"], font=(FONT, 10), cursor="hand2")
+        lk.pack(side="right", padx=10)
+        lk.bind("<Button-1>", lambda ev: self.browse_root_main())
+
+        sf = tk.Frame(side, bg=C["side"])
+        sf.pack(fill="x", padx=16)
+        tk.Label(sf, text="🔍", bg=C["side"], fg=C["dim"], font=(FONT, 9)).pack(side="left")
         self.v_search = tk.StringVar()
         self.v_search.trace_add("write", lambda *a: self.refresh_patients())
-        ttk.Entry(top, textvariable=self.v_search, width=18).pack(side="left")
+        tk.Entry(sf, textvariable=self.v_search, bg=C["side"], fg=C["text"], insertbackground=C["text"],
+                 relief="flat", font=(FONT, 9), highlightthickness=1, highlightbackground="#222a35",
+                 highlightcolor=C["curline"]).pack(side="left", fill="x", expand=True, padx=(4, 0), ipady=3)
 
-        mid = ttk.Frame(f)
-        mid.pack(fill="both", expand=True, padx=8)
-        self.ptree = ttk.Treeview(mid, columns=("name", "status"), show="headings",
-                                  selectmode="extended", height=12)
-        self.ptree.heading("name", text="Пациент (папка)")
-        self.ptree.heading("status", text="Снимки")
-        self.ptree.column("name", width=560)
-        self.ptree.column("status", width=300)
-        sb = ttk.Scrollbar(mid, orient="vertical", command=self.ptree.yview)
-        self.ptree.configure(yscrollcommand=sb.set)
-        self.ptree.pack(side="left", fill="both", expand=True)
-        sb.pack(side="left", fill="y")
-        self.ptree.bind("<Double-1>", lambda e: self.open_folder())
-
-        sel = ttk.Frame(f)
-        sel.pack(fill="x", padx=8, pady=4)
-        ttk.Button(sel, text="Выделить все", command=lambda: self.ptree.selection_set(
-            self.ptree.get_children())).pack(side="left", padx=2)
-        ttk.Button(sel, text="Выделить без снимков", command=self.select_not_done).pack(side="left", padx=2)
-        ttk.Button(sel, text="Снять выделение", command=lambda: self.ptree.selection_remove(
-            self.ptree.selection())).pack(side="left", padx=2)
+        hf = tk.Frame(side, bg=C["side"])
+        hf.pack(fill="x", padx=16, pady=(12, 2))
+        self.v_count = tk.StringVar()
         self.v_sel_info = tk.StringVar()
-        ttk.Label(sel, textvariable=self.v_sel_info, foreground="#1a5fb4").pack(side="left", padx=10)
-        self.ptree.bind("<<TreeviewSelect>>", lambda e: self.v_sel_info.set(
-            f"выбрано: {len(self.ptree.selection())}  (Ctrl/Shift + клик — несколько)"))
+        tk.Label(hf, textvariable=self.v_count, bg=C["side"], fg=C["dim"], font=(FONT, 8, "bold")).pack(side="left")
+        tk.Label(hf, textvariable=self.v_sel_info, bg=C["side"], fg=C["dim"], font=(FONT, 8, "bold")).pack(side="right")
+        lf = tk.Frame(side, bg=C["side"])
+        lf.pack(fill="x", padx=16, pady=(0, 4))
+        for txt, fn in (("все", lambda: self.ptree.selection_set(self.ptree.get_children())),
+                        ("без снимков", self.select_not_done),
+                        ("снять выбор", lambda: self.ptree.selection_set([]))):
+            l = tk.Label(lf, text=txt, fg=C["link"], bg=C["side"], font=(FONT, 9), cursor="hand2")
+            l.pack(side="left", padx=(0, 12))
+            l.bind("<Button-1>", lambda ev, f=fn: f())
 
-        bt = ttk.Frame(f)
-        bt.pack(fill="x", padx=8, pady=4)
-        ttk.Button(bt, text="▶ Выбранные папки (F9)", command=self.start_selected).pack(
-            side="left", padx=4, ipady=6)
-        ttk.Button(bt, text="▶▶ Все папки", command=self.start_all).pack(side="left", padx=4, ipady=6)
-        ttk.Button(bt, text="📷 Один снимок (F10)", command=self.start_single).pack(side="left", padx=4, ipady=6)
-        ttk.Button(bt, text="■ Стоп (Esc)", command=self.request_stop).pack(side="left", padx=4, ipady=6)
-        ttk.Button(bt, text="📂 Открыть папку", command=self.open_folder).pack(side="left", padx=4, ipady=6)
+        # --- кнопки (снизу)
+        bf = tk.Frame(side, bg=C["side"])
+        bf.pack(side="bottom", fill="x", padx=16, pady=16)
+        self.btn_main = dark_button(bf, "▶  Выбранные папки (F9)", self.main_button, primary=True, big=True)
+        self.btn_main.pack(fill="x")
+        row = tk.Frame(bf, bg=C["side"])
+        row.pack(fill="x", pady=(8, 0))
+        for i, (txt, fn) in enumerate((("▶▶ Все папки", self.start_all), ("📷 Один снимок", self.start_single),
+                                       ("📂 Папка", self.open_folder), ("⚙", self.show_settings))):
+            b = dark_button(row, txt, fn)
+            b.grid(row=0, column=i, sticky="ew", padx=(0 if i == 0 else 6, 0))
+            row.columnconfigure(i, weight=0 if txt == "⚙" else 1)
 
-        ttk.Label(f, text="Перед запуском откройте Ez3D-i на весь экран (любой снимок). Программа сама откроет "
-                          "каждого пациента из папки «д» (ГЛАВНОЕ МЕНЮ → Открыть), сделает снимки 5…11 и сохранит "
-                          "их в папку пациента. Во время работы не трогайте мышь. Стоп — Esc или мышь в левый "
-                          "верхний угол экрана.",
-                  wraplength=920, foreground="#555").pack(fill="x", padx=10, pady=4)
+        self.ptree = PatientList(side, self.update_sel_info, self.open_patient_folder, self.preview_patient)
+        self.ptree.pack(fill="both", expand=True, padx=14)
 
-        lb = ttk.LabelFrame(f, text="Журнал")
-        lb.pack(fill="both", expand=True, padx=8, pady=6)
-        self.txt = tk.Text(lb, height=10, wrap="word")
+        # --- правая часть
+        tf = tk.Frame(content, bg=C["bg"])
+        tf.pack(fill="x", padx=24, pady=(18, 0))
+        self.v_head = tk.StringVar(value="Выберите пациентов")
+        self.v_headsub = tk.StringVar()
+        tk.Label(tf, textvariable=self.v_head, bg=C["bg"], fg=C["white"], font=(FONT, 18, "bold")).pack(side="left")
+        tk.Label(tf, textvariable=self.v_headsub, bg=C["bg"], fg=C["dim"], font=(FONT, 11)).pack(side="left", padx=12, pady=(6, 0))
+
+        self.bar = tk.Canvas(content, height=8, bg="#1c232e", highlightthickness=0, bd=0)
+        self.bar.pack(fill="x", padx=24, pady=(12, 6))
+        self.bar_val = 0.0
+        self.bar.bind("<Configure>", lambda e: self.set_progress(self.bar_val))
+
+        sl = tk.Frame(content, bg=C["bg"])
+        sl.pack(fill="x", padx=24)
+        self.v_status = tk.StringVar(value="Откройте Ez3D-i на весь экран, отметьте пациентов слева и нажмите "
+                                           "«Выбранные папки». Во время работы не трогайте мышь.")
+        self.v_eta = tk.StringVar()
+        tk.Label(sl, textvariable=self.v_status, bg=C["bg"], fg="#9aa4b2", font=(FONT, 10), anchor="w",
+                 justify="left", wraplength=640).pack(side="left", fill="x", expand=True)
+        tk.Label(sl, textvariable=self.v_eta, bg=C["bg"], fg="#9aa4b2", font=(FONT, 10)).pack(side="right")
+
+        cf = tk.Frame(content, bg=C["bg"])
+        cf.pack(fill="x", padx=24, pady=10)
+        self.chips = {}
+        for k, txt in (("grid", "Сетка включена"), ("cross", "Крестик убран"), ("loaded", "Пациент загружен")):
+            l = tk.Label(cf, text="○ " + txt, font=(FONT, 9), padx=10, pady=4, highlightthickness=1)
+            l.pack(side="left", padx=(0, 8))
+            self.chips[k] = (l, txt)
+        self.reset_chips()
+
+        gf = tk.Frame(content, bg=C["bg"])
+        gf.pack(fill="x", padx=24)
+        self.cards = []
+        titles = snap_titles(self.cfg) or [""] * 7
+        fn = int(self.cfg.get("first_number", 5))
+        for i in range(max(7, len(titles))):
+            card = tk.Frame(gf, bg=C["card"], highlightthickness=1, highlightbackground="#232b36")
+            card.grid(row=i // 4, column=i % 4, padx=(0, 10), pady=(0, 10), sticky="nsew")
+            img = tk.Label(card, bg="#05070a", fg=C["link"], font=(FONT, 28), bd=0)
+            img.pack(fill="both")
+            cap = tk.Label(card, bg=C["card"], fg="#9aa4b2", font=(FONT, 9), anchor="w", padx=8, pady=5,
+                           text=f"{fn + i}.jpg  {titles[i] if i < len(titles) else ''}")
+            cap.pack(fill="x")
+            self.cards.append({"frame": card, "img": img, "cap": cap})
+        for c in range(4):
+            gf.columnconfigure(c, weight=1, uniform="cards")
+        self.thumb_state = (None, None)
+        self._resize_job = None
+        self._last_w = 0
+
+        def on_resize(e):
+            if abs(e.width - self._last_w) < 8:
+                return
+            self._last_w = e.width
+            if self._resize_job:
+                self.root.after_cancel(self._resize_job)
+            self._resize_job = self.root.after(250, lambda: self.show_thumbs(*self.thumb_state))
+        gf.bind("<Configure>", on_resize)
+
+        lb = tk.Frame(content, bg=C["card"], highlightthickness=1, highlightbackground="#222a35")
+        lb.pack(fill="both", expand=True, padx=24, pady=(4, 18))
+        self.txt = tk.Text(lb, height=6, wrap="word", bg=C["card"], fg="#8a95a3", insertbackground=C["text"],
+                           relief="flat", font=(MONO, 9), padx=10, pady=8, highlightthickness=0)
         self.txt.pack(fill="both", expand=True)
         self.refresh_patients()
+        self.root.after(200, lambda: self.show_thumbs(None))
+
+    # --- полоска, «чипы», миниатюры
+    def set_progress(self, v):
+        self.bar_val = max(0.0, min(1.0, v))
+        w = self.bar.winfo_width()
+        self.bar.delete("all")
+        if self.bar_val > 0:
+            self.bar.create_rectangle(0, 0, int(w * self.bar_val), 8, fill=C["blue2"], width=0)
+
+    def reset_chips(self):
+        for k, (l, txt) in self.chips.items():
+            l.configure(text="○ " + txt, fg=C["dim"], bg=C["bg"], highlightbackground=C["line"])
+
+    def set_chip(self, k, ok, text=None):
+        if k not in self.chips:
+            return
+        l, txt = self.chips[k]
+        if ok is None:
+            return
+        if ok:
+            l.configure(text="✓ " + (text or txt), fg=C["chip"], bg=C["chip_bg"], highlightbackground=C["chip_line"])
+        else:
+            l.configure(text="✕ " + (text or txt), fg=C["err"], bg=C["err_bg"], highlightbackground="#5a2a28")
+
+    def card_size(self):
+        gw = self.cards[0]["frame"].master.winfo_width()
+        w = (gw // 4 - 12) if gw > 200 else 200
+        return w - 2, int((w - 2) * 0.66)
+
+    def show_thumbs(self, folder, current=None):
+        """Миниатюры 5…11.jpg из папки пациента; current — номер карточки, которая снимается сейчас."""
+        self.thumbs = []
+        self.thumb_state = (folder, current)
+        ext = self.cfg.get("image_format", "jpg")
+        fn = int(self.cfg.get("first_number", 5))
+        tw, th = self.card_size()
+        for i, c in enumerate(self.cards):
+            path = os.path.join(folder, f"{fn + i}.{ext}") if folder else None
+            ph = None
+            if path and os.path.exists(path) and ImageTk and (current is None or i < current):
+                try:
+                    im = Image.open(path)
+                    im.thumbnail((tw, th))
+                    bgim = Image.new("RGB", (tw, th), (5, 7, 10))
+                    bgim.paste(im.convert("RGB"), ((tw - im.width) // 2, (th - im.height) // 2))
+                    ph = ImageTk.PhotoImage(bgim)
+                except Exception:
+                    ph = None
+            if not ph:
+                ph = tk.PhotoImage(width=tw, height=th)
+            c["img"].configure(image=ph, text="◌" if i == current else "", compound="center",
+                               width=tw, height=th)
+            self.thumbs.append(ph)
+            c["frame"].configure(highlightbackground=C["blue2"] if i == current else "#232b36")
+            c["cap"].configure(fg=C["text"] if i == current else "#9aa4b2")
+
+    def preview_patient(self, d):
+        if self.worker and self.worker.is_alive():
+            return
+        name, date = split_name(os.path.basename(d))
+        tgt = target_folder(self.cfg, d)
+        _, ndcm = dicom_info(self.cfg, d)
+        have = self.count_shots(tgt)
+        self.v_head.set(name)
+        self.v_headsub.set(" · ".join(x for x in (date, f"{ndcm} .dcm", f"снимков {have} из {len(self.cards)}") if x))
+        self.set_progress(have / max(1, len(self.cards)))
+        self.v_status.set(tgt)
+        self.v_eta.set("")
+        self.reset_chips()
+        self.ptree.set_current(d)
+        self.show_thumbs(tgt)
+
+    def count_shots(self, folder):
+        ext = self.cfg.get("image_format", "jpg")
+        fn = int(self.cfg.get("first_number", 5))
+        return sum(1 for i in range(len(self.cards)) if os.path.exists(os.path.join(folder, f"{fn + i}.{ext}")))
+
+    def update_sel_info(self):
+        self.v_sel_info.set(f"ВЫБРАНО {len(self.ptree.selection())}")
+
+    def open_patient_folder(self, d):
+        t = target_folder(self.cfg, d)
+        folder = t if os.path.isdir(t) else d
+        if os.path.isdir(folder) and hasattr(os, "startfile"):
+            os.startfile(folder)
+
+    def main_button(self):
+        if self.worker and self.worker.is_alive():
+            self.request_stop()
+        else:
+            self.start_selected()
+
+    def set_running(self, running):
+        if running:
+            self.btn_main.configure(text="■  Остановить (Esc)", bg=C["blue"])
+        else:
+            self.btn_main.configure(text="▶  Выбранные папки (F9)", bg=C["blue"])
+
+    # --- события от исполнителя (из рабочего потока)
+    def ui(self, fn, *a):
+        self.root.after(0, lambda: fn(*a))
+
+    def on_step(self, st):
+        def f():
+            rs = self.run_state
+            if not rs:
+                return
+            if st.get("type") == "snap":
+                n = rs["shot"]
+                self.v_headsub.set(f"пациент {rs['k']} из {rs['n']} · снимок {n + 1} из {len(self.cards)}")
+                self.show_thumbs(rs["tgt"], current=n)
+                self.set_progress((rs["k"] - 1 + n / len(self.cards)) / rs["n"])
+            self.v_status.set(st.get("name", ""))
+        self.ui(f)
+
+    def on_check(self, grid_ok, cross_ok):
+        def f():
+            self.set_chip("grid", grid_ok, None if grid_ok or grid_ok is None else "Сетку включить не удалось")
+            self.set_chip("cross", cross_ok, None if cross_ok or cross_ok is None else "Крестик не убрался")
+        self.ui(f)
+
+    def on_loaded(self):
+        self.ui(lambda: self.set_chip("loaded", True))
+
+    def on_saved(self, path):
+        def f():
+            rs = self.run_state
+            if not rs:
+                return
+            rs["shot"] += 1
+            self.show_thumbs(rs["tgt"], current=rs["shot"] if rs["shot"] < len(self.cards) else None)
+            self.ptree.set_badge(rs["d"], "run", f"● {rs['shot']}/{len(self.cards)}")
+            self.set_progress((rs["k"] - 1 + rs["shot"] / len(self.cards)) / rs["n"])
+        self.ui(f)
+
+    def on_patient(self, d, k, n):
+        def f():
+            name, date = split_name(os.path.basename(d))
+            tgt = target_folder(self.cfg, d)
+            self.run_state = {"d": d, "k": k, "n": n, "tgt": tgt, "shot": 0, "t0": time.time()}
+            self.v_head.set(name)
+            self.v_headsub.set(f"пациент {k} из {n}")
+            self.reset_chips()
+            self.ptree.set_current(d)
+            self.ptree.set_badge(d, "run", f"● 0/{len(self.cards)}")
+            self.show_thumbs(None)
+            self.set_progress((k - 1) / n)
+            self.tick_eta()
+        self.ui(f)
+
+    def tick_eta(self):
+        rs = self.run_state
+        if not rs or not (self.worker and self.worker.is_alive()):
+            self.v_eta.set("")
+            return
+        per = self.batch_avg or 60.0
+        left = per * (rs["n"] - rs["k"] + 1) - (time.time() - rs["t0"])
+        left = max(left, 5)
+        self.v_eta.set(f"осталось ≈ {int(left // 60)} мин {int(left % 60):02d} с" if left >= 60
+                       else f"осталось ≈ {int(left)} с")
+        self.root.after(1000, self.tick_eta)
 
     def browse_root_main(self):
         d = filedialog.askdirectory(initialdir=self.v_root_main.get() or "C:\\")
@@ -830,20 +1258,28 @@ class App:
             self.cfg["root_folder"] = root
             if hasattr(self, "v_root"):
                 self.v_root.set(root)
-        keep = set(self.ptree.selection())
-        self.ptree.delete(*self.ptree.get_children())
         q = self.v_search.get().strip().lower() if hasattr(self, "v_search") else ""
+        n_img = len(self.cards) if hasattr(self, "cards") else 7
+        items, total = [], 0
         for d in list_patient_dirs(root):
-            name = os.path.basename(d)
-            if q and q not in name.lower():
+            base = os.path.basename(d)
+            total += 1
+            if q and q not in base.lower():
                 continue
+            name, date = split_name(base)
             tgt = target_folder(self.cfg, d)
-            fn = int(self.cfg.get("first_number", 5))
-            status = f"✔ есть {fn}.jpg…" if is_done(self.cfg, tgt) else "— нет снимков"
             _, ndcm = dicom_info(self.cfg, d)
-            status += f"   |  д: {ndcm} .dcm" if ndcm else "   |  нет DICOM в «" + self.cfg.get("dicom_subfolder", "д") + "»"
-            self.ptree.insert("", "end", iid=d, values=(name, status))
-        self.ptree.selection_set([i for i in keep if self.ptree.exists(i)])
+            sub = " · ".join(x for x in (date, f"{ndcm} .dcm") if x)
+            if is_done(self.cfg, tgt):
+                kind, btxt = "ok", f"✓ {self.count_shots(tgt) if hasattr(self, 'cards') else n_img}/{n_img}"
+            elif not ndcm:
+                kind, btxt = "err", "нет DICOM"
+            else:
+                kind, btxt = "wait", "нет снимков"
+            items.append((d, name, sub, kind, btxt))
+        self.ptree.fill(items)
+        self.v_count.set(f"ПАЦИЕНТЫ · {total}")
+        self.update_sel_info()
 
     def select_not_done(self):
         ids = [i for i in self.ptree.get_children()
@@ -851,8 +1287,7 @@ class App:
         self.ptree.selection_set(ids)
 
     def selected_dirs(self):
-        order = list(self.ptree.get_children())
-        return sorted(self.ptree.selection(), key=order.index)
+        return self.ptree.selection()
 
     def log(self, msg):
         line = f"{datetime.now():%H:%M:%S} {msg}"
@@ -862,6 +1297,7 @@ class App:
         except Exception:
             pass
         self.root.after(0, lambda: (self.txt.insert("end", line + "\n"), self.txt.see("end")))
+
 
     # ---------- вкладка «Сценарий»
     def cur_steps(self):
@@ -1321,11 +1757,15 @@ class App:
         if ask is None:
             ask = self.cfg.get("pause_before_patient", True) and not auto_open
         self.stop_event.clear()
+        self.batch_avg = None
+        self.set_running(True)
         if self.cfg.get("minimize_during_run", True):
             self.root.iconify()
+            self.settings_win.withdraw()
 
         def work():
             t0 = time.time()
+            durations = []
             done, skipped, total_imgs = 0, 0, 0
             try:
                 for k, d in enumerate(dirs, 1):
@@ -1352,8 +1792,11 @@ class App:
                             raise Stopped()
                         time.sleep(0.5)
                     self.log(f"=== {k}/{len(dirs)} {name} → {tgt}")
+                    tp = time.time()
+                    self.on_patient(d, k, len(dirs))
                     start = int(self.cfg.get("first_number", 5)) if main else next_number(tgt)
-                    runner = Runner(self.cfg, tgt, start, self.log, self.stop_event, d, overwrite=main)
+                    runner = Runner(self.cfg, tgt, start, self.log, self.stop_event, d, overwrite=main,
+                                    ui=self if main else None)
                     if auto_open:
                         self.log("  открываю пациента в EasyDent…")
                         runner.run(self.cfg["open_steps"])
@@ -1362,7 +1805,8 @@ class App:
                         runner.run(self.cfg.get("close_steps", []))
                     total_imgs += len(runner.saved)
                     done += 1
-                    self.root.after(0, self.refresh_patients)
+                    durations.append(time.time() - tp)
+                    self.batch_avg = sum(durations) / len(durations)
                 self.log(f"Готово за {time.time() - t0:.0f} с. Пациентов: {done}, пропущено: {skipped}, "
                          f"снимков: {total_imgs}")
                 if done == 1 and self.cfg.get("open_folder_after") and total_imgs:
@@ -1376,11 +1820,25 @@ class App:
                 with open(LOG_PATH, "a", encoding="utf-8") as fh:
                     fh.write(traceback.format_exc())
             finally:
-                self.root.after(0, lambda: (self.close_patient_prompt(), self.root.deiconify(),
-                                            self.refresh_patients()))
+                self.root.after(0, lambda: self.batch_finished(dirs, main))
 
         self.worker = threading.Thread(target=work, daemon=True)
         self.worker.start()
+
+    def batch_finished(self, dirs, main):
+        self.close_patient_prompt()
+        self.root.deiconify()
+        self.set_running(False)
+        rs, self.run_state = self.run_state, None
+        self.refresh_patients()
+        self.v_eta.set("")
+        if rs and main:
+            self.ptree.set_current(rs["d"])
+            self.show_thumbs(rs["tgt"])
+            self.v_headsub.set(f"пациент {rs['k']} из {rs['n']} · снимков {self.count_shots(rs['tgt'])} из {len(self.cards)}")
+            self.set_progress(rs["k"] / rs["n"] if rs["k"] == rs["n"] else (rs["k"] - 1) / rs["n"])
+        last = self.txt.get("end-2l", "end-1c").strip()
+        self.v_status.set(last[9:] if len(last) > 9 else last)
 
     def launch(self, steps, single_test=False):
         """Выполнение отдельных шагов (кнопка «Выполнить шаг» на вкладке «Сценарий»)."""
