@@ -13,7 +13,6 @@ EasyShot — автоматические снимки 3D-реконструкц
 """
 import ctypes
 import json
-import math
 import os
 import re
 import subprocess
@@ -33,7 +32,6 @@ if sys.platform == "win32":
 else:  # для отладки не под Windows
     import pyautogui
 from PIL import Image, ImageDraw
-import numpy as np
 
 try:
     import keyboard  # глобальные горячие клавиши
@@ -41,7 +39,7 @@ except Exception:  # pragma: no cover
     keyboard = None
 
 APP_NAME = "EasyShot"
-APP_VERSION = "0.11"
+APP_VERSION = "0.12"
 
 # ---------------------------------------------------------------- DPI
 # Координаты должны быть физическими пикселями экрана.
@@ -93,23 +91,6 @@ class WinInput:
             time.sleep(duration / n)
         self.u.SetCursorPos(int(x), int(y))
 
-    def moveReal(self, x, y, duration=0.5):
-        x0, y0 = self.position()
-        n = max(1, int(duration * 60))
-        for i in range(1, n + 1):
-            t = i / n
-            self._abs(x0 + (x - x0) * t, y0 + (y - y0) * t)
-            time.sleep(duration / n)
-        self._abs(x, y)
-
-    def _abs(self, x, y):
-        """Настоящее движение мыши (как от руки), чтобы Ez3D-i видел наведение на линии и центр."""
-        w, h = self.size()
-        self.u.mouse_event(0x8001, int(round(x * 65535 / max(1, w - 1))),
-                           int(round(y * 65535 / max(1, h - 1))), 0, 0)
-        if self.position() != (int(x), int(y)):
-            self.u.SetCursorPos(int(x), int(y))
-
     def _btn(self, down):
         self.u.mouse_event(0x0002 if down else 0x0004, 0, 0, 0, 0)
 
@@ -127,12 +108,6 @@ class WinInput:
         time.sleep(0.03)
         self._btn(False)
 
-    def mouseDown(self):
-        self._btn(True)
-
-    def mouseUp(self):
-        self._btn(False)
-
     def dragTo(self, x, y, duration=0.6, button="left"):
         self._failsafe()
         self._btn(True)
@@ -140,13 +115,6 @@ class WinInput:
         self.moveTo(x, y, duration)
         time.sleep(0.15)
         self._btn(False)
-
-    def rightClick(self, x, y):
-        self.moveTo(x, y)
-        time.sleep(0.05)
-        self.u.mouse_event(0x0008, 0, 0, 0, 0)
-        time.sleep(0.03)
-        self.u.mouse_event(0x0010, 0, 0, 0, 0)
 
     def _vk(self, k):
         k = k.strip().lower()
@@ -185,50 +153,6 @@ def config_dir():
 CONFIG_PATH = os.path.join(config_dir(), "config.json")
 LOG_PATH = os.path.join(config_dir(), "easyshot.log")
 
-# Снимки 12 (позвонки, «бабочка») и 13 (дыхательные пути) — по записи экрана от 01.12.2026.
-# Всё автоматически, без остановок: если программа что-то не нашла, она берёт лучший вариант.
-STEPS_12_13 = [
-    {"on": True, "type": "dblclick", "name": "12: вернуть 4 окна (двойной клик по заголовку «3D»)",
-     "x": 230, "y": 112, "wait": 2.5},
-    {"on": True, "type": "tools_off", "name": "12: снять инструмент «рука/лупа», если выбран", "wait": 0.3},
-    {"on": True, "type": "mpr_spine", "name": "12: найти позвонки — центр перекрестия и наклон по шее", "wait": 1.0},
-    {"on": True, "type": "checkbox", "name": "12: включить «Резкость»", "x": 104, "y": 685, "state": True,
-     "wait": 1.0},
-    {"on": True, "type": "rclick", "name": "12: правый клик в окне Coronal", "x": 704, "y": 446, "wait": 0.8},
-    {"on": True, "type": "click", "name": "12: «Толщина»", "x": 740, "y": 482, "wait": 0.8},
-    {"on": True, "type": "click", "name": "12: толщина 1 мм", "x": 928, "y": 558, "wait": 1.5},
-    {"on": True, "type": "zoom40", "name": "12: лупой приблизить до «40 mm» (с проверкой надписи)",
-     "x": 623, "y": 336, "wait": 0.6},
-    {"on": True, "type": "click", "name": "12: инструмент «Рука»", "x": 229, "y": 75, "wait": 0.6},
-    {"on": True, "type": "mpr_pan", "name": "12: сдвинуть срезы, чтобы позвонки были в кадре", "wait": 0.8},
-    {"on": True, "type": "grid", "name": "12: выключить сетку", "state": False, "wait": 0.5},
-    {"on": True, "type": "hide_cross_mpr", "name": "12: убрать перекрестие во всех трёх окнах (пробел)",
-     "panes": ["cor", "sag", "ax"], "wait": 0.5},
-    {"on": True, "type": "snap", "name": "СНИМОК: позвонки (бабочка)", "rect": [404, 100, 1520, 930],
-     "check": False, "park": [100, 1045]},
-    {"on": True, "type": "click", "name": "13: «Измерить дыхательный путь»", "x": 103, "y": 202, "wait": 3.0},
-    {"on": True, "type": "airway", "name": "13: провести линию по дыхательному пути сверху вниз", "wait": 1.0},
-    {"on": True, "type": "wait_busy", "name": "13: ждать расчёт дыхательного пути", "timeout": 120, "wait": 1.0},
-    {"on": True, "type": "click", "name": "13: «Изменить макет»", "x": 103, "y": 966, "wait": 1.5},
-    {"on": True, "type": "click", "name": "13: макет «3D + три окна»", "x": 644, "y": 304, "wait": 0.6},
-    {"on": True, "type": "click", "name": "13: OK", "x": 1258, "y": 810, "wait": 3.0},
-    {"on": True, "type": "hide_cross_3d", "name": "13: убрать крестик в 3D (пробел)", "wait": 0.5},
-    {"on": True, "type": "drag_label", "name": "13: «Общий объём» к отметке 250", "label": "volume",
-     "to": [291, 643], "wait": 0.5},
-    {"on": True, "type": "drag_label", "name": "13: «Мин. область» к отметке 350", "label": "minarea",
-     "to": [266, 975], "wait": 0.5},
-    {"on": True, "type": "click", "name": "13: редактор кривой", "x": 158, "y": 357, "wait": 1.5},
-    {"on": True, "type": "click", "name": "13: «SoftTissueBone» в списке", "x": 1632, "y": 956, "wait": 1.5},
-    {"on": True, "type": "click", "name": "13: OK в редакторе кривой", "x": 1832, "y": 982, "wait": 2.5},
-    {"on": True, "type": "grid", "name": "13: сетка выключена", "state": False, "wait": 0.3},
-    {"on": True, "type": "snap", "name": "СНИМОК: дыхательные пути", "rect": [196, 104, 1918, 1036],
-     "check": False, "park": [100, 1045]},
-    {"on": True, "type": "click", "name": "Вернуть макет «4 окна»: «Изменить макет»", "x": 103, "y": 966,
-     "wait": 1.5},
-    {"on": True, "type": "click", "name": "Макет «4 окна»", "x": 852, "y": 436, "wait": 0.6},
-    {"on": True, "type": "click", "name": "OK", "x": 1258, "y": 810, "wait": 2.0},
-]
-
 # Все координаты — экранные пиксели для Ez3D-i, развёрнутого на весь экран
 # 1920x1080, масштаб 100% (сняты с видео). Если у вас иначе — «Записать координату».
 DEFAULT_STEPS = [
@@ -257,7 +181,7 @@ DEFAULT_STEPS = [
     {"on": True, "type": "snap", "name": "СНИМОК: 3/4 слева"},
     {"on": True, "type": "click", "name": "Вид снизу (кнопка 7)", "x": 1123, "y": 1018, "wait": 1.5},
     {"on": True, "type": "snap", "name": "СНИМОК: снизу"},
-] + json.loads(json.dumps(STEPS_12_13))
+]
 
 # Открытие пациента прямо в Ez3D-i (по видео): ГЛАВНОЕ МЕНЮ → Открыть → файл .dcm из папки «д».
 # В окне «Открыть» вставляется полный путь к первому .dcm-файлу пациента, затем Enter.
@@ -281,8 +205,8 @@ SCENARIOS = [("open_steps", "1. Открытие пациента"), ("steps", "
 SCENARIO_DEFAULTS = {"open_steps": DEFAULT_OPEN_STEPS, "steps": DEFAULT_STEPS, "close_steps": DEFAULT_CLOSE_STEPS}
 
 DEFAULT_CONFIG = {
-    "steps_rev": 5,
     "root_folder": r"D:\20",
+    "steps_rev": 6,
     # Снимки кладутся в подпапку пациента: {фио} — имя папки без даты рождения, {папка} — имя папки целиком
     "save_into_subfolder": False,  # по умолчанию — прямо в папку пациента, рядом с папкой «д»
     "first_number": 5,             # снимки черепа нумеруются 5, 6, … 11 (как на видео)
@@ -325,34 +249,26 @@ def load_config():
                 saved.pop("open_steps", None)
                 saved.pop("close_steps", None)
             cfg.update(saved)
-            # 0.8: снимки 7 и 8 поменяны местами; добавлены снимки 12 и 13
             st = cfg.get("steps")
-            if isinstance(st, list) and "steps" in saved and int(saved.get("steps_rev", 0)) < 3:
-                i1 = next((i for i, x in enumerate(st) if x.get("type") == "click" and x.get("x") == 928
-                           and x.get("y") == 1018), None)
-                i5 = next((i for i, x in enumerate(st) if x.get("type") == "click" and x.get("x") == 1060
-                           and x.get("y") == 1018), None)
-                if i1 is not None and i5 is not None:
-                    for k in ("x", "name"):
-                        st[i1][k], st[i5][k] = st[i5][k], st[i1][k]
-                    n1, n5 = i1 + 1, i5 + 1
-                    if n1 < len(st) and n5 < len(st) and st[n1].get("type") == st[n5].get("type") == "snap":
-                        st[n1]["name"], st[n5]["name"] = st[n5]["name"], st[n1]["name"]
-                if not any(x.get("type") in ("mpr_spine", "airway") for x in st):
-                    st.extend(json.loads(json.dumps(STEPS_12_13)))
-            # 0.9: возврат к 4 окнам — двойной клик по заголовку «3D» (раньше кликали по пустому месту)
-            if isinstance(st, list) and int(saved.get("steps_rev", 0)) < 4:
-                for x in st:
-                    if x.get("type") == "dblclick" and x.get("x") == 1765 and x.get("y") == 223:
-                        x.update({"x": 230, "y": 112,
-                                  "name": "12: вернуть 4 окна (двойной клик по заголовку «3D»)"})
-            # 0.11: шаги 12–13 переписаны (лупа до 40 mm, крестик во всех окнах) — ставим их заново
-            if isinstance(st, list) and int(saved.get("steps_rev", 0)) < 5:
+            rev = int(saved.get("steps_rev", 0))
+            if isinstance(st, list) and "steps" in saved and rev < 6:
+                # 0.8–0.11 добавляли снимки 12 и 13 — убираем их (пользователь от них отказался)
                 cut = next((i for i, x in enumerate(st) if str(x.get("name", "")).startswith("12:")), None)
                 if cut is not None:
                     del st[cut:]
-                    st.extend(json.loads(json.dumps(STEPS_12_13)))
-            cfg["steps_rev"] = 5
+                # 0.8: снимки 7 и 8 поменяны местами (в настройках от 0.7 и раньше — меняем)
+                if rev < 3:
+                    i1 = next((i for i, x in enumerate(st) if x.get("type") == "click" and x.get("x") == 928
+                               and x.get("y") == 1018), None)
+                    i5 = next((i for i, x in enumerate(st) if x.get("type") == "click" and x.get("x") == 1060
+                               and x.get("y") == 1018), None)
+                    if i1 is not None and i5 is not None:
+                        for k in ("x", "name"):
+                            st[i1][k], st[i5][k] = st[i5][k], st[i1][k]
+                        n1, n5 = i1 + 1, i5 + 1
+                        if n1 < len(st) and n5 < len(st) and st[n1].get("type") == st[n5].get("type") == "snap":
+                            st[n1]["name"], st[n5]["name"] = st[n5]["name"], st[n1]["name"]
+            cfg["steps_rev"] = 6
             # 0.6: после открытия каждого снимка — проверка сетки и крестика
             st = cfg.get("steps")
             if isinstance(st, list) and not any(x.get("type") == "check_view" for x in st):
@@ -640,356 +556,6 @@ def next_number(folder):
     return mx + 1
 
 
-# ---------------------------------------------------------------- снимки 12 и 13: «зрение»
-# Окна MPR в раскладке «4 окна» (Ez3D-i на весь экран 1920×1080).
-MPR_PANES = {"cor": [192, 104, 1054, 568], "sag": [1058, 104, 1918, 568], "ax": [192, 574, 1054, 1036]}
-MPR_LINES = {"cor": ("red", "blue"), "sag": ("yellow", "blue"), "ax": ("red", "yellow")}
-
-# Надписи «Общий объём …» и «Мин. область …» (белый текст), сняты с вашей записи экрана
-LABEL_TPL = {
-    "volume": [
-        "................####..................#..#...............####.................",
-        ".......####....#.......................##...............#.....................",
-        "......#....#..#........................................#......................",
-        ".....#......#.#####..#..#..#..#....#.#....#......####..#####..###.....####..##",
-        ".....#......#.#....#.#..#..#..#...##.#...##.....#....#.#....#...#....#....#.##",
-        ".....#......#.#....#.#..#..#..#..#.#.#..#.#.....#....#.#....#...#....#....#.#.",
-        ".....#......#.#....#.#..#..#..#..#.#.#..#.#.....#....#.#....#...###..######.#.",
-        ".....#......#.#....#.#..#..#..#.#..#.#.#..#.....#....#.#....#...#..#.#......#.",
-        "......#....#..#....#.#..#..#..##...#.##...#.....#....#.#....#...#..#.#....#.#.",
-        ".......####....####..########.#....#.#....#......####...####....###...####..#.",
-        "............................#.................................................",
-        "............................#.................................................",
-    ],
-    "minarea": [
-        "........................................####...............................",
-        "##....##...............................#...................................",
-        "##....##..............................#....................................",
-        "#.#..#.#.#....#.#....#..........####..#####...#####..###...####.#####.#....",
-        "#.#..#.#.#...##.#....#.........#....#.#....#..#...#.....#.#.......#...#....",
-        "#.#..#.#.#..#.#.#....#.........#....#.#....#..#...#.....#.#.......#...#....",
-        "#..##..#.#..#.#.######.........#....#.#....#..#...#..####.#.......#...####.",
-        "#..##..#.#.#..#.#....#.........#....#.#....#..#...#.#...#.#.......#...#...#",
-        "#......#.##...#.#....#..#......#....#.#....#..#...#.#...#.#.......#...#...#",
-        "#......#.#....#.#....#..#.......####...####..#....#..####..####...#...####.",
-    ],
-}
-
-
-def grab_np(rect):
-    return np.asarray(grab(rect).convert("RGB")).astype(np.int16)
-
-
-def _chroma(a, c):
-    r, g, b = a[..., 0], a[..., 1], a[..., 2]
-    if c == "red":
-        return r - (g + b) / 2
-    if c == "yellow":
-        return (r + g) / 2 - b
-    return b - (r + g) / 2  # blue
-
-
-def _line_points(a, color, vertical):
-    """Тонкие (1–2 px) яркие цветные линии перекрестия MPR."""
-    if not vertical:
-        a = a.transpose(1, 0, 2)
-    L = a.sum(2) / 3.0
-    ch = _chroma(a, color)
-    pk = ((L[:, 2:-2] > L[:, :-4] + 25) & (L[:, 2:-2] > L[:, 4:] + 25) & (ch[:, 2:-2] > 14)
-          & (ch[:, 2:-2] > ch[:, :-4] + 8) & (ch[:, 2:-2] > ch[:, 4:] + 8))
-    ys, xs = np.nonzero(pk)
-    return ys, xs + 2
-
-
-def _ransac(ys, xs, maxslope=0.7, it=300, tol=1.5):
-    n = len(xs)
-    if n < 15:
-        return None
-    rng = np.random.default_rng(7)
-    best = None
-    for _ in range(it):
-        i, j = rng.integers(0, n, 2)
-        if abs(int(ys[i]) - int(ys[j])) < 20:
-            continue
-        a = (xs[j] - xs[i]) / (ys[j] - ys[i])
-        if abs(a) > maxslope:
-            continue
-        b = xs[i] - a * ys[i]
-        k = np.abs(xs - (a * ys + b)) < tol
-        if best is None or k.sum() > best[0]:
-            best = (int(k.sum()), k)
-    if best is None or best[0] < 15:
-        return None
-    k = best[1]
-    A = np.polyfit(ys[k], xs[k], 1)
-    span = int(ys[k].max() - ys[k].min())
-    return float(A[0]), float(A[1]), best[0], span
-
-
-def fit_mpr_line(a, color, vertical):
-    ys, xs = _line_points(a, color, vertical)
-    return _ransac(ys, xs)
-
-
-def mpr_center(pane):
-    """Центр перекрестия в окне MPR (экранные координаты) и наклоны линий."""
-    rect = MPR_PANES[pane]
-    a = grab_np(rect)
-    vc, hc = MPR_LINES[pane]
-    V = fit_mpr_line(a, vc, True)
-    Hh = fit_mpr_line(a, hc, False)
-    if not V or not Hh:
-        return None
-    av, bv = V[0], V[1]
-    ah, bh = Hh[0], Hh[1]
-    x = (av * bh + bv) / (1 - av * ah)
-    y = ah * x + bh
-    return x + rect[0], y + rect[1], av, ah
-
-
-def mpr_lines_visible(pane="cor"):
-    a = grab_np(MPR_PANES[pane])
-    vc, hc = MPR_LINES[pane]
-    for c, v in ((vc, True), (hc, False)):
-        f = fit_mpr_line(a, c, v)
-        if f and f[2] > 60:
-            return True
-    return False
-
-
-def spine_axis(gray):
-    """Шейный отдел в сагиттальном срезе (лицо слева): ищем дыхательный путь (тёмный канал)
-    и сразу за ним тела позвонков. Возвращает (наклон a в x=a*y+b, b, верх столба y) в координатах окна."""
-    H, W = gray.shape
-    pts = []
-    k5 = np.ones(5) / 5
-    for y in range(int(H * 0.3), int(H * 0.95), 4):
-        r = np.convolve(gray[max(0, y - 2):y + 3].mean(0), k5, "same")
-        lo, hi = int(W * 0.3), int(W * 0.8)
-        dark = r[lo:hi] < 30
-        runs, s = [], None
-        for i, v in enumerate(np.append(dark, False)):
-            if v and s is None:
-                s = i
-            if not v and s is not None:
-                if i - s >= 6:
-                    runs.append((s + lo, i + lo))
-                s = None
-        for _a0, a1 in reversed(runs):  # самый задний тёмный участок, за которым есть ткань
-            seg = r[a1:a1 + 80]
-            if len(seg) < 60 or seg[5:60].mean() < 45:
-                continue
-            idx = np.nonzero(seg > 63)[0]
-            if len(idx) >= 6:
-                pts.append((y, a1 + idx.mean()))
-            break
-    if len(pts) < 8:
-        return None
-    P = np.array(pts, dtype=float)
-    # самый длинный непрерывный участок (разрыв не больше 12 px)
-    best, cur = [], [P[0]]
-    for p in P[1:]:
-        if p[0] - cur[-1][0] <= 12:
-            cur.append(p)
-        else:
-            best = cur if len(cur) > len(best) else best
-            cur = [p]
-    best = np.array(cur if len(cur) > len(best) else best)
-    if len(best) < 8:
-        return None
-    A = np.polyfit(best[:, 0], best[:, 1], 1)
-    res = np.abs(best[:, 1] - np.polyval(A, best[:, 0]))
-    keep = res < np.percentile(res, 75) + 3
-    A = np.polyfit(best[keep, 0], best[keep, 1], 1)
-    return float(A[0]), float(A[1]), float(best[keep, 0].min())
-
-
-def incisor_level(gray):
-    """Уровень режущего края резцов (самая яркая эмаль в передней части сагиттального среза)."""
-    H, W = gray.shape
-    m = gray[40:H - 40, :int(W * 0.55)] > 200
-    ys = np.nonzero(m)[0]
-    if len(ys) < 30:
-        return None
-    return float(np.median(ys)) + 40
-
-
-def airway_path(gray, box):
-    """Тёмный канал дыхательного пути в большом сагиттальном окне. Возвращает [(y, x, ширина)] сверху вниз."""
-    x0, y0, x1, y1 = box
-    W = x1 - x0
-    k5 = np.ones(5) / 5
-    rows = {}
-    for y in range(y0 + 10, y1 - 10, 3):
-        r = np.convolve(gray[y - 1:y + 2].mean(0), k5, "same")
-        lo, hi = x0 + int(W * 0.25), x0 + int(W * 0.85)
-        d = r[lo:hi] < 32
-        cand, s = [], None
-        for i, v in enumerate(np.append(d, False)):
-            if v and s is None:
-                s = i
-            if not v and s is not None:
-                a, b = s + lo, i + lo
-                s = None
-                if b - a < 4 or b - a > 160:
-                    continue
-                left, right = r[max(x0, a - 25):a - 3], r[b + 3:b + 25]
-                if len(left) < 10 or len(right) < 10 or left.mean() < 40 or right.mean() < 40:
-                    continue
-                cand.append(((a + b) / 2, b - a))
-        rows[y] = cand
-    ys = sorted(rows)
-    best = None
-    for y_seed in ys[len(ys) // 3: 2 * len(ys) // 3]:
-        for c in rows[y_seed]:
-            path = [(y_seed,) + c]
-            for step in (-1, 1):
-                xc, i, miss = c[0], ys.index(y_seed) + step, 0
-                while 0 <= i < len(ys):
-                    cs = [k for k in rows[ys[i]] if abs(k[0] - xc) < 30]
-                    if not cs:
-                        miss += 1
-                        if miss > 3:
-                            break
-                    else:
-                        miss = 0
-                        kk = min(cs, key=lambda k: abs(k[0] - xc))
-                        xc = kk[0]
-                        path.append((ys[i],) + kk)
-                    i += step
-            if best is None or len(path) > len(best):
-                best = path
-    if not best or len(best) < 20:
-        return None
-    return sorted(best)
-
-
-def _dark(gray, x, y, r=5, thr=40):
-    a = gray[y - r:y + r + 1, x - r:x + r + 1]
-    return a.size > 0 and float(a.max()) < thr
-
-
-def _run_center(gray, x, y, thr=40):
-    """Середина тёмного отрезка строки y вокруг x (чтобы точка была посередине канала)."""
-    row = gray[y]
-    a = b = x
-    while a > 0 and row[a - 1] < thr and x - a < 120:
-        a -= 1
-    while b < len(row) - 1 and row[b + 1] < thr and b - x < 120:
-        b += 1
-    return (a + b) // 2
-
-
-def airway_points(gray, box, shrink=0):
-    """Две точки строго внутри чёрного канала: верх носоглотки и низ дыхательного пути.
-    shrink — на сколько шагов отступать внутрь канала при повторной попытке."""
-    p = airway_path(gray, box)
-    if not p:
-        return None
-    # верх: первая строка, где канал уже широкий (носоглотка), а не узкий носовой ход
-    i0 = next((i for i, q in enumerate(p) if q[2] >= 25), 0)
-    # …и где путь уже повернул вниз к глотке (x близко к оси глотки), а не у хоан
-    x_ph = float(np.median([q[1] for q in p[len(p) // 2:]]))
-    i0 = next((i for i in range(i0, len(p)) if p[i][1] >= x_ph - 60), i0)
-    i1 = len(p) - 1
-    m = 4 + 4 * shrink  # отступ внутрь, в шагах по 3 пикселя
-    cand_top = list(range(min(i0 + m, i1), i1))
-    cand_bot = list(range(max(i1 - m, 0), 0, -1))
-
-    def pick(order, r):
-        for i in order:
-            y, x, _ = p[i]
-            y = int(y)
-            x = _run_center(gray, int(x), y)
-            if _dark(gray, x, y, r) and _dark(gray, x, y - r - 4, 3) and _dark(gray, x, y + r + 4, 3):
-                return i, (x, y)
-        return None, None
-
-    # верхняя точка — там, где чёрная область просторная (носоглотка), а не узкий проход
-    it, top = pick(cand_top, 10)
-    if top is None:
-        it, top = pick(cand_top, 5)
-    ib, bot = pick(cand_bot, 5)
-    if top is None or bot is None or ib - it < 15:
-        return None
-    return top, bot
-
-
-def warning_dialog():
-    """Окно Ez3D-i «Внимание!» посреди экрана: белая полоса заголовка, под ней ровное тёмно-серое тело."""
-    a = np.asarray(grab([700, 400, 1220, 620]).convert("L")).astype(int)
-    rows = (a[:, 30:-30] > 240).mean(1)
-    tops = np.nonzero(rows > 0.95)[0]
-    if len(tops) < 20:
-        return False
-    body = a[tops.max() + 15:tops.max() + 90, 60:-60]
-    return body.size > 0 and 55 < float(np.median(body)) < 115 and float((np.abs(body - np.median(body)) < 6).mean()) > 0.8
-
-
-SCALE_DIGITS = {
-    "4": ["....#.", "...##.", "..#.#.", ".#..#.", "#...#.", "######", "....#.", "....#.", "....#."],
-    "8": [".####.", "#....#", "#....#", "#....#", ".####.", "#....#", "#....#", "#....#", ".####."],
-    "0": [".####.", "#....#", "#....#", "#....#", "#....#", "#....#", "#....#", "#....#", ".####."],
-}
-SCALE_POS = {"cor": (1011, 438), "sag": (1875, 438), "ax": (1011, 908)}
-
-
-def scale_label(pane="cor"):
-    """Читает две цифры масштаба («80 mm», «40 mm») в правом нижнем углу окна. Неизвестные цифры — «?»."""
-    x0, y0 = SCALE_POS[pane]
-    a = np.asarray(grab([x0 - 3, y0 - 3, x0 + 20, y0 + 13]).convert("L")) > 150
-    out = ""
-    for dx in (0, 7):
-        best, bs = "?", 0.0
-        for d, rows in SCALE_DIGITS.items():
-            t = np.array([[c == "#" for c in r] for r in rows])
-            for oy in range(0, 6):
-                for ox in range(0, 6):
-                    w = a[oy:oy + 9, ox + dx:ox + dx + 6]
-                    if w.shape != t.shape:
-                        continue
-                    sc = float((w == t).mean())
-                    if sc > bs:
-                        best, bs = d, sc
-        out += best if bs > 0.95 else "?"
-    return out
-
-
-def find_label(name, rect):
-    """Ищет надпись (белый текст) в прямоугольнике экрана. Возвращает (x, y) левого верхнего угла и оценку."""
-    tpl = np.array([[ch == "#" for ch in row] for row in LABEL_TPL[name]], dtype=float)
-    a = grab_np(rect)
-    mn, mx = a.min(2), a.max(2)
-    m = ((mn > 150) & (mx - mn < 60)).astype(float)
-    H, W = m.shape
-    h, w = tpl.shape
-    T = np.where(tpl > 0, 1.0, -0.6)
-    S = (H + h, W + w)
-    c = np.fft.irfft2(np.fft.rfft2(m, s=S) * np.fft.rfft2(T[::-1, ::-1], s=S), s=S)[h - 1:H, w - 1:W]
-    y, x = np.unravel_index(int(np.argmax(c)), c.shape)
-    return x + rect[0], y + rect[1], float(c.max() / tpl.sum())
-
-
-def button_pressed(x, y):
-    """Кнопка-переключатель панели инструментов нажата (тёмный фон ≈72, обычный ≈92)."""
-    a = np.asarray(grab([x - 20, y - 17, x + 20, y + 18]).convert("L")).astype(int)
-    border = np.concatenate([a[:3].ravel(), a[-3:].ravel(), a[:, :3].ravel(), a[:, -3:].ravel()])
-    return float(np.median(border)) < 82
-
-
-def checkbox_checked(x, y):
-    a = grab_np([x - 6, y - 6, x + 7, y + 7])
-    return int(((a[..., 1] > 140) & (a[..., 2] > 140) & (a[..., 0] < 120)).sum()) > 8
-
-
-def long_hline(rect, color="blue", frac=0.5):
-    """Длинная тонкая горизонтальная линия (крестик в 3D) — не путать с окраской дыхательного пути."""
-    a = grab_np(rect)
-    f = fit_mpr_line(a, color, False)
-    return bool(f and f[3] > (rect[2] - rect[0]) * frac)
-
-
-
 # ---------------------------------------------------------------- исполнитель
 
 class Stopped(Exception):
@@ -1056,18 +622,15 @@ class Runner:
                 self.log("  ВНИМАНИЕ: крестик не убрался")
         self.notify("on_check", grid_ok, cross_ok)
 
-    def snap(self, st=None):
-        st = st or {}
+    def snap(self):
         if self.cfg.get("wait_stable", True):
             wait_stable(self.cfg, self.stop)
-        park = st.get("park") or [self.cfg["view_rect"][0] + 5, self.cfg["view_rect"][3] - 5]
-        pyautogui.moveTo(*park)
-        if st.get("check", True):
-            self.check_view()
+        pyautogui.moveTo(self.cfg["view_rect"][0] + 5, self.cfg["view_rect"][3] - 5)
+        self.check_view()
         # убираем курсор из кадра
-        pyautogui.moveTo(*park)
+        pyautogui.moveTo(self.cfg["view_rect"][0] + 5, self.cfg["view_rect"][3] - 5)
         time.sleep(0.3)
-        img = grab(st["rect"]) if st.get("rect") else make_snapshot(self.cfg)
+        img = make_snapshot(self.cfg)
         os.makedirs(self.folder, exist_ok=True)
         ext = self.cfg.get("image_format", "jpg").lower()
         while True:
@@ -1159,225 +722,10 @@ class Runner:
                 wait_stable(self.cfg, self.stop)
             self.check_view()
         elif t == "snap":
-            self.snap(st)
-        elif t == "rclick":
-            pyautogui.rightClick(st["x"], st["y"])
-        elif hasattr(self, "step_" + t):
-            getattr(self, "step_" + t)(st)
+            self.snap()
         else:
             raise RuntimeError(f"Неизвестный тип шага: {t}")
         self.sleep(float(st.get("wait", 0.3)))
-
-    # ---------- снимки 12 и 13 (без остановок: если что-то не найдено — берём лучший вариант и идём дальше)
-    def drag(self, x1, y1, x2, y2, duration=0.8):
-        pyautogui.moveTo(int(x1), int(y1))
-        time.sleep(0.25)
-        pyautogui.dragTo(int(x2), int(y2), duration=duration, button="left")
-        time.sleep(0.4)
-
-    def step_tools_off(self, st):
-        for x in st.get("buttons", [229, 278]):
-            if button_pressed(x, 75):
-                self.log(f"  инструмент ({x}, 75) включён — выключаю")
-                pyautogui.click(x, 75)
-                self.sleep(0.6)
-
-    @staticmethod
-    def move_real(x, y, duration=0.5):
-        getattr(pyautogui, "moveReal", pyautogui.moveTo)(int(x), int(y), duration)
-
-    def hover(self, x, y, wait=0.6):
-        """Плавно навести мышь и подождать, чтобы Ez3D-i показал нужный курсор (перемещение/поворот)."""
-        self.move_real(x, y, 0.5)
-        self.sleep(wait)
-
-    def slow_drag(self, x1, y1, x2, y2, duration=1.2):
-        self.hover(x1, y1)
-        pyautogui.mouseDown()
-        self.sleep(0.3)
-        self.move_real(x2, y2, duration)
-        self.sleep(0.3)
-        pyautogui.mouseUp()
-        self.sleep(0.6)
-
-    def step_mpr_spine(self, st):
-        sx0, sy0, sx1, sy1 = MPR_PANES["sag"]
-        c = mpr_center("sag")
-        if not c:
-            self.log("  ВНИМАНИЕ: не вижу перекрестие в Sagittal — пропускаю выравнивание")
-            return
-        cx, cy = c[0], c[1]
-        gray = np.asarray(grab(MPR_PANES["sag"]).convert("L")).astype(float)
-        ax = spine_axis(gray)
-        lvl = incisor_level(gray)
-        H = sy1 - sy0
-        if ax is None:
-            self.log("  ВНИМАНИЕ: позвонки не найдены — оставляю центр как есть")
-            return
-        a = max(-0.3, min(0.3, ax[0]))
-        ty = lvl if lvl else max(ax[2] + 60, H * 0.5)
-        ty = max(H * 0.35, min(H * 0.8, ty))
-        tx = a * ty + ax[1] + float(st.get("anterior_offset", 8))
-        tx, ty = tx + sx0, ty + sy0
-        self.log(f"  позвонки: центр ({tx:.0f}, {ty:.0f}), наклон {math.degrees(math.atan(a)):.1f}°")
-        # 1) сделать окно Sagittal активным: просто завести туда мышь
-        self.hover(sx1 - 60, sy0 + 60, 0.5)
-        # 2) перетащить центр перекрестия (курсор-крестик со стрелками)
-        moved = False
-        for _ in range(2):
-            self.slow_drag(cx, cy, tx, ty)
-            c = mpr_center("sag")
-            if not c:
-                break
-            if abs(c[0] - tx) < 12 and abs(c[1] - ty) < 12:
-                moved = True
-                break
-            if abs(c[2]) > 0.05 or abs(c[3]) > 0.05:
-                self.log("  ВНИМАНИЕ: вместо сдвига линии повернулись — дальше не трогаю")
-                return
-            cx, cy = c[0], c[1]
-        if not moved:
-            self.log("  ВНИМАНИЕ: центр перекрестия не сдвинулся — поворот пропускаю")
-            return
-        cx, cy, cur_a = c[0], c[1], c[2]
-        # 3) поворот: ручка на жёлтой линии выше центра
-        R = min(float(st.get("handle", 160)), cy - sy0 - 40)
-        hy = cy - R
-        for _ in range(2):
-            if abs(cur_a - a) < 0.03:
-                break
-            hx = cx - cur_a * R
-            goal = cx - a * R
-            self.slow_drag(hx, hy, goal, hy, duration=1.0)
-            c2 = mpr_center("sag")
-            if not c2:
-                break
-            if abs(c2[2] - a) > abs(cur_a - a) + 0.05 or abs(c2[0] - cx) > 15 or abs(c2[1] - cy) > 15:
-                self.log("  ВНИМАНИЕ: поворот пошёл не так — возвращаю линию обратно")
-                self.slow_drag(c2[0] - c2[2] * R, hy, cx - cur_a * R, hy, duration=1.0)
-                break
-            cur_a = c2[2]
-        self.log(f"  наклон после поворота: {math.degrees(math.atan(cur_a)):.1f}°")
-
-    def step_mpr_pan(self, st):
-        targets = st.get("targets") or {"cor": [551, 278], "sag": [210, 221], "ax": [557, 145]}
-        for pane, (px, py) in targets.items():
-            c = mpr_center(pane)
-            if not c:
-                self.log(f"  ВНИМАНИЕ: перекрестие в окне {pane} не найдено — не двигаю")
-                continue
-            r = MPR_PANES[pane]
-            self.drag(c[0], c[1], r[0] + px, r[1] + py, duration=0.7)
-
-    def step_checkbox(self, st):
-        want = bool(st.get("state", True))
-        if checkbox_checked(st["x"], st["y"]) != want:
-            pyautogui.click(st["x"], st["y"])
-            self.sleep(0.8)
-            if checkbox_checked(st["x"], st["y"]) != want:
-                self.log("  ВНИМАНИЕ: галочка не переключилась")
-
-    def step_grid(self, st):
-        want = bool(st.get("state", False))
-        gx, gy = self.cfg.get("grid_button", [670, 75])
-        if button_pressed(gx, gy) == want:
-            return
-        self.log("  " + ("включаю" if want else "выключаю") + " сетку")
-        pyautogui.click(gx, gy)
-        self.sleep(1.5)
-        if button_pressed(gx, gy) != want:
-            self.log("  ВНИМАНИЕ: сетка не переключилась")
-
-    def step_hide_cross_mpr(self, st):
-        panes = st.get("panes") or [st.get("pane", "cor")]
-        ok = True
-        for pane in panes:
-            r = MPR_PANES[pane]
-            for _ in range(2):
-                if not mpr_lines_visible(pane):
-                    break
-                # окно становится активным, когда над ним мышь — пробел действует на него
-                self.hover(r[2] - 40, r[1] + 70, 0.5)
-                self.log(f"  вижу перекрестие в окне {pane} — нажимаю пробел")
-                pyautogui.hotkey("space")
-                self.sleep(1.2)
-            if mpr_lines_visible(pane):
-                self.log(f"  ВНИМАНИЕ: перекрестие в окне {pane} не убралось")
-                ok = False
-        park = st.get("park", [100, 1045])
-        pyautogui.moveTo(park[0], park[1])
-        self.notify("on_check", None, ok)
-
-    def step_zoom40(self, st):
-        x, y = st.get("x", 623), st.get("y", 336)
-        if scale_label("cor") == "40":
-            return
-        for attempt in range(2):
-            if not button_pressed(278, 75):
-                pyautogui.click(278, 75)
-                self.sleep(0.8)
-            before = scale_label("cor")
-            for _ in range(st.get("max_clicks", 6)):
-                self.hover(x, y, 0.3)
-                pyautogui.click(int(x), int(y))
-                self.sleep(1.2)
-                lab = scale_label("cor")
-                if lab == "40":
-                    self.log("  масштаб 40 mm")
-                    return
-            if scale_label("cor") != before:
-                break
-            self.log("  масштаб не меняется — заново выбираю лупу")
-        self.log(f"  ВНИМАНИЕ: не вижу «40 mm» (сейчас: {scale_label('cor') or '?'})")
-
-    def step_hide_cross_3d(self, st):
-        rect = st.get("rect", [196, 104, 1340, 1036])
-        if long_hline(rect):
-            self.log("  вижу крестик в 3D — нажимаю пробел")
-            pyautogui.hotkey("space")
-            self.sleep(1.5)
-            if long_hline(rect):
-                self.log("  ВНИМАНИЕ: крестик в 3D не убрался")
-                return
-        self.notify("on_check", None, True)
-
-    def step_airway(self, st):
-        box = st.get("box", [196, 104, 1630, 1036])
-        for attempt in range(3):
-            gray = np.asarray(grab([0, 0, 1920, 1080]).convert("L")).astype(float)
-            pts = airway_points(gray, box, shrink=attempt)
-            if pts:
-                top, bot = pts
-                self.log(f"  дыхательный путь: от ({top[0]}, {top[1]}) до ({bot[0]}, {bot[1]})")
-            else:
-                top, bot = tuple(st.get("default_top", [812, 560])), tuple(st.get("default_bottom", [830, 860]))
-                self.log("  ВНИМАНИЕ: канал не найден — веду линию по стандартным точкам")
-            # Ez3D-i: щелчок — верхняя точка, затем щелчок — нижняя (каждую точку надо закрепить щелчком)
-            pyautogui.click(int(top[0]), int(top[1]))
-            self.sleep(0.8)
-            self.move_real(bot[0], bot[1], 0.8)
-            self.sleep(0.4)
-            pyautogui.click(int(bot[0]), int(bot[1]))
-            self.sleep(1.5)
-            if not warning_dialog():
-                return
-            self.log("  Ez3D-i: точка вне дыхательного пути — закрываю окно и пробую точки глубже в канале")
-            pyautogui.press("enter")
-            self.sleep(1.0)
-        self.log("  ВНИМАНИЕ: дыхательный путь так и не принят программой Ez3D-i")
-
-    def step_wait_busy(self, st):
-        self.sleep(float(st.get("min", 4)))
-        wait_stable(self.cfg, self.stop, timeout=float(st.get("timeout", 120)))
-
-    def step_drag_label(self, st):
-        rect = st.get("rect", [196, 104, 1340, 1036])
-        x, y, score = find_label(st["label"], rect)
-        if score < 0.45:
-            self.log(f"  ВНИМАНИЕ: надпись не найдена (оценка {score:.2f}) — пропускаю")
-            return
-        tx, ty = st["to"]
-        self.drag(x + 20, y + 7, tx + 20, ty + 7, duration=0.8)
 
     def run(self, steps):
         for i, st in enumerate(steps, 1):
@@ -1407,17 +755,6 @@ STEP_TYPES = {
     "run": "запустить команду",
     "wait_loaded": "ждать загрузку",
     "check_view": "проверить сетку/крестик",
-    "rclick": "правый клик",
-    "tools_off": "снять инструмент",
-    "mpr_spine": "найти позвонки (авто)",
-    "mpr_pan": "сдвинуть срезы (авто)",
-    "checkbox": "галочка вкл/выкл",
-    "grid": "сетка вкл/выкл",
-    "hide_cross_mpr": "убрать перекрестие MPR",
-    "hide_cross_3d": "убрать крестик 3D",
-    "airway": "дыхательный путь (авто)",
-    "wait_busy": "ждать расчёт",
-    "drag_label": "перетащить надпись",
 }
 
 
@@ -1736,17 +1073,16 @@ class App:
         self.cards = []
         titles = snap_titles(self.cfg) or [""] * 7
         fn = int(self.cfg.get("first_number", 5))
-        COLS = 5
         for i in range(max(7, len(titles))):
             card = tk.Frame(gf, bg=C["card"], highlightthickness=1, highlightbackground="#232b36")
-            card.grid(row=i // COLS, column=i % COLS, padx=(0, 10), pady=(0, 10), sticky="nsew")
+            card.grid(row=i // 4, column=i % 4, padx=(0, 10), pady=(0, 10), sticky="nsew")
             img = tk.Label(card, bg="#05070a", fg=C["link"], font=(FONT, 28), bd=0)
             img.pack(fill="both")
             cap = tk.Label(card, bg=C["card"], fg="#9aa4b2", font=(FONT, 9), anchor="w", padx=8, pady=5,
                            text=f"{fn + i}.jpg  {titles[i] if i < len(titles) else ''}")
             cap.pack(fill="x")
             self.cards.append({"frame": card, "img": img, "cap": cap})
-        for c in range(COLS):
+        for c in range(4):
             gf.columnconfigure(c, weight=1, uniform="cards")
         self.thumb_state = (None, None)
         self._resize_job = None
@@ -1794,7 +1130,7 @@ class App:
 
     def card_size(self):
         gw = self.cards[0]["frame"].master.winfo_width()
-        w = (gw // 5 - 12) if gw > 200 else 160
+        w = (gw // 4 - 12) if gw > 200 else 200
         return w - 2, int((w - 2) * 0.66)
 
     def show_thumbs(self, folder, current=None):
