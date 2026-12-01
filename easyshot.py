@@ -39,7 +39,7 @@ except Exception:  # pragma: no cover
     keyboard = None
 
 APP_NAME = "EasyShot"
-APP_VERSION = "0.5"
+APP_VERSION = "0.6"
 
 # ---------------------------------------------------------------- DPI
 # Координаты должны быть физическими пикселями экрана.
@@ -159,6 +159,7 @@ DEFAULT_STEPS = [
     {"on": True, "type": "activate", "name": "Активировать и развернуть окно Ez3D-i"},
     {"on": True, "type": "dblclick", "name": "Развернуть окно 3D на весь экран (двойной клик по заголовку «3D»)",
      "x": 1115, "y": 582, "wait": 2.0},
+    {"on": True, "type": "check_view", "name": "Проверить: сетка включена, крестик по центру убран"},
     {"on": True, "type": "click", "name": "Пресет цвета VR №1 (золотистый)", "x": 48, "y": 310, "wait": 2.0},
     {"on": True, "type": "click", "name": "Вид спереди", "x": 994, "y": 1018, "wait": 1.5},
     {"on": True, "type": "snap", "name": "СНИМОК: спереди, пресет 1"},
@@ -247,6 +248,13 @@ def load_config():
                 saved.pop("open_steps", None)
                 saved.pop("close_steps", None)
             cfg.update(saved)
+            # 0.6: после открытия каждого снимка — проверка сетки и крестика
+            st = cfg.get("steps")
+            if isinstance(st, list) and not any(x.get("type") == "check_view" for x in st):
+                pos = next((i + 1 for i, x in enumerate(st) if x.get("type") == "dblclick"),
+                           next((i + 1 for i, x in enumerate(st) if x.get("type") == "activate"), 0))
+                st.insert(pos, {"on": True, "type": "check_view",
+                                "name": "Проверить: сетка включена, крестик по центру убран"})
         except Exception:
             pass
     return cfg
@@ -557,6 +565,7 @@ class Runner:
 
     def check_view(self):
         """Сетка включена, крестика нет."""
+        self.log("  проверка: сетка и крестик")
         rect = self.cfg["view_rect"]
         if self.cfg.get("ensure_grid", True):
             for attempt in range(2):
@@ -670,6 +679,11 @@ class Runner:
             pyautogui.hotkey(*st["keys"].split("+"))
         elif t == "wait":
             pass
+        elif t == "check_view":
+            pyautogui.moveTo(self.cfg["view_rect"][0] + 5, self.cfg["view_rect"][3] - 5)
+            if self.cfg.get("wait_stable", True):
+                wait_stable(self.cfg, self.stop)
+            self.check_view()
         elif t == "snap":
             self.snap()
         else:
@@ -702,6 +716,7 @@ STEP_TYPES = {
     "close_window": "закрыть окно",
     "run": "запустить команду",
     "wait_loaded": "ждать загрузку",
+    "check_view": "проверить сетку/крестик",
 }
 
 
