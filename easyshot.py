@@ -41,7 +41,7 @@ except Exception:  # pragma: no cover
     keyboard = None
 
 APP_NAME = "EasyShot"
-APP_VERSION = "0.8"
+APP_VERSION = "0.9"
 
 # ---------------------------------------------------------------- DPI
 # Координаты должны быть физическими пикселями экрана.
@@ -165,8 +165,8 @@ LOG_PATH = os.path.join(config_dir(), "easyshot.log")
 # Снимки 12 (позвонки, «бабочка») и 13 (дыхательные пути) — по записи экрана от 01.12.2026.
 # Всё автоматически, без остановок: если программа что-то не нашла, она берёт лучший вариант.
 STEPS_12_13 = [
-    {"on": True, "type": "dblclick", "name": "12: вернуть 4 окна (двойной клик по пустому месту 3D)",
-     "x": 1765, "y": 223, "wait": 2.5},
+    {"on": True, "type": "dblclick", "name": "12: вернуть 4 окна (двойной клик по заголовку «3D»)",
+     "x": 230, "y": 112, "wait": 2.5},
     {"on": True, "type": "tools_off", "name": "12: снять инструмент «рука/лупа», если выбран", "wait": 0.3},
     {"on": True, "type": "mpr_spine", "name": "12: найти позвонки — центр перекрестия и наклон по шее", "wait": 1.0},
     {"on": True, "type": "checkbox", "name": "12: включить «Резкость»", "x": 104, "y": 685, "state": True,
@@ -258,7 +258,7 @@ SCENARIOS = [("open_steps", "1. Открытие пациента"), ("steps", "
 SCENARIO_DEFAULTS = {"open_steps": DEFAULT_OPEN_STEPS, "steps": DEFAULT_STEPS, "close_steps": DEFAULT_CLOSE_STEPS}
 
 DEFAULT_CONFIG = {
-    "steps_rev": 3,
+    "steps_rev": 4,
     "root_folder": r"D:\20",
     # Снимки кладутся в подпапку пациента: {фио} — имя папки без даты рождения, {папка} — имя папки целиком
     "save_into_subfolder": False,  # по умолчанию — прямо в папку пациента, рядом с папкой «д»
@@ -317,7 +317,13 @@ def load_config():
                         st[n1]["name"], st[n5]["name"] = st[n5]["name"], st[n1]["name"]
                 if not any(x.get("type") in ("mpr_spine", "airway") for x in st):
                     st.extend(json.loads(json.dumps(STEPS_12_13)))
-            cfg["steps_rev"] = 3
+            # 0.9: возврат к 4 окнам — двойной клик по заголовку «3D» (раньше кликали по пустому месту)
+            if isinstance(st, list) and int(saved.get("steps_rev", 0)) < 4:
+                for x in st:
+                    if x.get("type") == "dblclick" and x.get("x") == 1765 and x.get("y") == 223:
+                        x.update({"x": 230, "y": 112,
+                                  "name": "12: вернуть 4 окна (двойной клик по заголовку «3D»)"})
+            cfg["steps_rev"] = 4
             # 0.6: после открытия каждого снимка — проверка сетки и крестика
             st = cfg.get("steps")
             if isinstance(st, list) and not any(x.get("type") == "check_view" for x in st):
@@ -829,6 +835,68 @@ def airway_path(gray, box):
     return sorted(best)
 
 
+def _dark(gray, x, y, r=5, thr=40):
+    a = gray[y - r:y + r + 1, x - r:x + r + 1]
+    return a.size > 0 and float(a.max()) < thr
+
+
+def _run_center(gray, x, y, thr=40):
+    """Середина тёмного отрезка строки y вокруг x (чтобы точка была посередине канала)."""
+    row = gray[y]
+    a = b = x
+    while a > 0 and row[a - 1] < thr and x - a < 120:
+        a -= 1
+    while b < len(row) - 1 and row[b + 1] < thr and b - x < 120:
+        b += 1
+    return (a + b) // 2
+
+
+def airway_points(gray, box, shrink=0):
+    """Две точки строго внутри чёрного канала: верх носоглотки и низ дыхательного пути.
+    shrink — на сколько шагов отступать внутрь канала при повторной попытке."""
+    p = airway_path(gray, box)
+    if not p:
+        return None
+    # верх: первая строка, где канал уже широкий (носоглотка), а не узкий носовой ход
+    i0 = next((i for i, q in enumerate(p) if q[2] >= 25), 0)
+    # …и где путь уже повернул вниз к глотке (x близко к оси глотки), а не у хоан
+    x_ph = float(np.median([q[1] for q in p[len(p) // 2:]]))
+    i0 = next((i for i in range(i0, len(p)) if p[i][1] >= x_ph - 60), i0)
+    i1 = len(p) - 1
+    m = 4 + 4 * shrink  # отступ внутрь, в шагах по 3 пикселя
+    cand_top = list(range(min(i0 + m, i1), i1))
+    cand_bot = list(range(max(i1 - m, 0), 0, -1))
+
+    def pick(order, r):
+        for i in order:
+            y, x, _ = p[i]
+            y = int(y)
+            x = _run_center(gray, int(x), y)
+            if _dark(gray, x, y, r) and _dark(gray, x, y - r - 4, 3) and _dark(gray, x, y + r + 4, 3):
+                return i, (x, y)
+        return None, None
+
+    # верхняя точка — там, где чёрная область просторная (носоглотка), а не узкий проход
+    it, top = pick(cand_top, 10)
+    if top is None:
+        it, top = pick(cand_top, 5)
+    ib, bot = pick(cand_bot, 5)
+    if top is None or bot is None or ib - it < 15:
+        return None
+    return top, bot
+
+
+def warning_dialog():
+    """Окно Ez3D-i «Внимание!» посреди экрана: белая полоса заголовка, под ней ровное тёмно-серое тело."""
+    a = np.asarray(grab([700, 400, 1220, 620]).convert("L")).astype(int)
+    rows = (a[:, 30:-30] > 240).mean(1)
+    tops = np.nonzero(rows > 0.95)[0]
+    if len(tops) < 20:
+        return False
+    body = a[tops.max() + 15:tops.max() + 90, 60:-60]
+    return body.size > 0 and 55 < float(np.median(body)) < 115 and float((np.abs(body - np.median(body)) < 6).mean()) > 0.8
+
+
 def find_label(name, rect):
     """Ищет надпись (белый текст) в прямоугольнике экрана. Возвращает (x, y) левого верхнего угла и оценку."""
     tpl = np.array([[ch == "#" for ch in row] for row in LABEL_TPL[name]], dtype=float)
@@ -1154,16 +1222,23 @@ class Runner:
 
     def step_airway(self, st):
         box = st.get("box", [196, 104, 1630, 1036])
-        gray = np.asarray(grab([0, 0, 1920, 1080]).convert("L")).astype(float)
-        p = airway_path(gray, box)
-        if p:
-            top = (p[0][1], p[0][0] + 15)
-            bot = (p[-1][1], min(box[3] - 10, p[-1][0] + 20))
-            self.log(f"  дыхательный путь: от ({top[0]:.0f}, {top[1]:.0f}) до ({bot[0]:.0f}, {bot[1]:.0f})")
-        else:
-            top, bot = tuple(st.get("default_top", [812, 534])), tuple(st.get("default_bottom", [916, 956]))
-            self.log("  ВНИМАНИЕ: канал не найден — веду линию по стандартным точкам")
-        self.drag(top[0], top[1], bot[0], bot[1], duration=1.2)
+        for attempt in range(3):
+            gray = np.asarray(grab([0, 0, 1920, 1080]).convert("L")).astype(float)
+            pts = airway_points(gray, box, shrink=attempt)
+            if pts:
+                top, bot = pts
+                self.log(f"  дыхательный путь: от ({top[0]}, {top[1]}) до ({bot[0]}, {bot[1]})")
+            else:
+                top, bot = tuple(st.get("default_top", [812, 560])), tuple(st.get("default_bottom", [830, 860]))
+                self.log("  ВНИМАНИЕ: канал не найден — веду линию по стандартным точкам")
+            self.drag(top[0], top[1], bot[0], bot[1], duration=1.2)
+            self.sleep(1.5)
+            if not warning_dialog():
+                return
+            self.log("  Ez3D-i: точка вне дыхательного пути — закрываю окно и пробую точки глубже в канале")
+            pyautogui.press("enter")
+            self.sleep(1.0)
+        self.log("  ВНИМАНИЕ: дыхательный путь так и не принят программой Ez3D-i")
 
     def step_wait_busy(self, st):
         self.sleep(float(st.get("min", 4)))
