@@ -41,7 +41,7 @@ except Exception:  # pragma: no cover
     keyboard = None
 
 APP_NAME = "EasyShot"
-APP_VERSION = "0.9"
+APP_VERSION = "0.10"
 
 # ---------------------------------------------------------------- DPI
 # Координаты должны быть физическими пикселями экрана.
@@ -93,6 +93,23 @@ class WinInput:
             time.sleep(duration / n)
         self.u.SetCursorPos(int(x), int(y))
 
+    def moveReal(self, x, y, duration=0.5):
+        x0, y0 = self.position()
+        n = max(1, int(duration * 60))
+        for i in range(1, n + 1):
+            t = i / n
+            self._abs(x0 + (x - x0) * t, y0 + (y - y0) * t)
+            time.sleep(duration / n)
+        self._abs(x, y)
+
+    def _abs(self, x, y):
+        """Настоящее движение мыши (как от руки), чтобы Ez3D-i видел наведение на линии и центр."""
+        w, h = self.size()
+        self.u.mouse_event(0x8001, int(round(x * 65535 / max(1, w - 1))),
+                           int(round(y * 65535 / max(1, h - 1))), 0, 0)
+        if self.position() != (int(x), int(y)):
+            self.u.SetCursorPos(int(x), int(y))
+
     def _btn(self, down):
         self.u.mouse_event(0x0002 if down else 0x0004, 0, 0, 0, 0)
 
@@ -108,6 +125,12 @@ class WinInput:
         time.sleep(0.08)
         self._btn(True)
         time.sleep(0.03)
+        self._btn(False)
+
+    def mouseDown(self):
+        self._btn(True)
+
+    def mouseUp(self):
         self._btn(False)
 
     def dragTo(self, x, y, duration=0.6, button="left"):
@@ -1124,6 +1147,24 @@ class Runner:
                 pyautogui.click(x, 75)
                 self.sleep(0.6)
 
+    @staticmethod
+    def move_real(x, y, duration=0.5):
+        getattr(pyautogui, "moveReal", pyautogui.moveTo)(int(x), int(y), duration)
+
+    def hover(self, x, y, wait=0.6):
+        """Плавно навести мышь и подождать, чтобы Ez3D-i показал нужный курсор (перемещение/поворот)."""
+        self.move_real(x, y, 0.5)
+        self.sleep(wait)
+
+    def slow_drag(self, x1, y1, x2, y2, duration=1.2):
+        self.hover(x1, y1)
+        pyautogui.mouseDown()
+        self.sleep(0.3)
+        self.move_real(x2, y2, duration)
+        self.sleep(0.3)
+        pyautogui.mouseUp()
+        self.sleep(0.6)
+
     def step_mpr_spine(self, st):
         sx0, sy0, sx1, sy1 = MPR_PANES["sag"]
         c = mpr_center("sag")
@@ -1136,35 +1177,49 @@ class Runner:
         lvl = incisor_level(gray)
         H = sy1 - sy0
         if ax is None:
-            self.log("  ВНИМАНИЕ: позвонки не найдены — беру центр окна и наклон 8°")
-            a, ty = 0.14, (lvl if lvl else H * 0.59)
-            tx = cx - sx0 + 100
-        else:
-            a = max(-0.4, min(0.4, ax[0]))
-            ty = lvl if lvl else max(ax[2] + 60, H * 0.5)
-            ty = max(H * 0.35, min(H * 0.8, ty))
-            tx = a * ty + ax[1] + float(st.get("anterior_offset", 8))
+            self.log("  ВНИМАНИЕ: позвонки не найдены — оставляю центр как есть")
+            return
+        a = max(-0.4, min(0.4, ax[0]))
+        ty = lvl if lvl else max(ax[2] + 60, H * 0.5)
+        ty = max(H * 0.35, min(H * 0.8, ty))
+        tx = a * ty + ax[1] + float(st.get("anterior_offset", 8))
         tx, ty = tx + sx0, ty + sy0
         self.log(f"  позвонки: центр ({tx:.0f}, {ty:.0f}), наклон {math.degrees(math.atan(a)):.1f}°")
+        # 1) сделать окно Sagittal активным: просто завести туда мышь
+        self.hover(sx1 - 60, sy0 + 60, 0.5)
+        # 2) перетащить центр перекрестия (курсор-крестик со стрелками)
+        moved = False
         for _ in range(2):
-            if abs(cx - tx) < 4 and abs(cy - ty) < 4:
-                break
-            self.drag(cx, cy, tx, ty)
+            self.slow_drag(cx, cy, tx, ty)
             c = mpr_center("sag")
             if not c:
                 break
-            cx, cy = c[0], c[1]
-        # поворот: тянем жёлтую линию за точку выше центра
-        R = float(st.get("handle", 180))
-        if ty - R < sy0 + 12:
-            R = ty - sy0 - 12
-        cur_a = c[2] if c else 0.0
-        for _ in range(2):
-            if abs(cur_a - a) < 0.025:
+            if abs(c[0] - tx) < 12 and abs(c[1] - ty) < 12:
+                moved = True
                 break
-            self.drag(tx + cur_a * (-R), ty - R, tx - a * R, ty - R)
+            if abs(c[2]) > 0.05 or abs(c[3]) > 0.05:
+                self.log("  ВНИМАНИЕ: вместо сдвига линии повернулись — дальше не трогаю")
+                return
+            cx, cy = c[0], c[1]
+        if not moved:
+            self.log("  ВНИМАНИЕ: центр перекрестия не сдвинулся — поворот пропускаю")
+            return
+        cx, cy, cur_a = c[0], c[1], c[2]
+        # 3) поворот: ручка на жёлтой линии выше центра
+        R = min(float(st.get("handle", 160)), cy - sy0 - 40)
+        hy = cy - R
+        for _ in range(2):
+            if abs(cur_a - a) < 0.03:
+                break
+            hx = cx - cur_a * R
+            goal = cx - a * R
+            self.slow_drag(hx, hy, goal, hy, duration=1.0)
             c2 = mpr_center("sag")
             if not c2:
+                break
+            if abs(c2[2] - a) > abs(cur_a - a) + 0.05 or abs(c2[0] - cx) > 15 or abs(c2[1] - cy) > 15:
+                self.log("  ВНИМАНИЕ: поворот пошёл не так — возвращаю линию обратно")
+                self.slow_drag(c2[0] - c2[2] * R, hy, cx - cur_a * R, hy, duration=1.0)
                 break
             cur_a = c2[2]
         self.log(f"  наклон после поворота: {math.degrees(math.atan(cur_a)):.1f}°")
@@ -1231,7 +1286,12 @@ class Runner:
             else:
                 top, bot = tuple(st.get("default_top", [812, 560])), tuple(st.get("default_bottom", [830, 860]))
                 self.log("  ВНИМАНИЕ: канал не найден — веду линию по стандартным точкам")
-            self.drag(top[0], top[1], bot[0], bot[1], duration=1.2)
+            # Ez3D-i: щелчок — верхняя точка, затем щелчок — нижняя (каждую точку надо закрепить щелчком)
+            pyautogui.click(int(top[0]), int(top[1]))
+            self.sleep(0.8)
+            self.move_real(bot[0], bot[1], 0.8)
+            self.sleep(0.4)
+            pyautogui.click(int(bot[0]), int(bot[1]))
             self.sleep(1.5)
             if not warning_dialog():
                 return
