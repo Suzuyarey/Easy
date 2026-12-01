@@ -41,7 +41,7 @@ except Exception:  # pragma: no cover
     keyboard = None
 
 APP_NAME = "EasyShot"
-APP_VERSION = "0.10"
+APP_VERSION = "0.11"
 
 # ---------------------------------------------------------------- DPI
 # Координаты должны быть физическими пикселями экрана.
@@ -197,13 +197,13 @@ STEPS_12_13 = [
     {"on": True, "type": "rclick", "name": "12: правый клик в окне Coronal", "x": 704, "y": 446, "wait": 0.8},
     {"on": True, "type": "click", "name": "12: «Толщина»", "x": 740, "y": 482, "wait": 0.8},
     {"on": True, "type": "click", "name": "12: толщина 1 мм", "x": 928, "y": 558, "wait": 1.5},
-    {"on": True, "type": "click", "name": "12: инструмент «Лупа»", "x": 278, "y": 75, "wait": 0.6},
-    {"on": True, "type": "click", "name": "12: увеличить (80 → 61 мм)", "x": 623, "y": 336, "wait": 1.2},
-    {"on": True, "type": "click", "name": "12: увеличить (61 → 40 мм)", "x": 623, "y": 336, "wait": 1.2},
+    {"on": True, "type": "zoom40", "name": "12: лупой приблизить до «40 mm» (с проверкой надписи)",
+     "x": 623, "y": 336, "wait": 0.6},
     {"on": True, "type": "click", "name": "12: инструмент «Рука»", "x": 229, "y": 75, "wait": 0.6},
     {"on": True, "type": "mpr_pan", "name": "12: сдвинуть срезы, чтобы позвонки были в кадре", "wait": 0.8},
     {"on": True, "type": "grid", "name": "12: выключить сетку", "state": False, "wait": 0.5},
-    {"on": True, "type": "hide_cross_mpr", "name": "12: убрать перекрестие (пробел)", "wait": 0.5},
+    {"on": True, "type": "hide_cross_mpr", "name": "12: убрать перекрестие во всех трёх окнах (пробел)",
+     "panes": ["cor", "sag", "ax"], "wait": 0.5},
     {"on": True, "type": "snap", "name": "СНИМОК: позвонки (бабочка)", "rect": [404, 100, 1520, 930],
      "check": False, "park": [100, 1045]},
     {"on": True, "type": "click", "name": "13: «Измерить дыхательный путь»", "x": 103, "y": 202, "wait": 3.0},
@@ -281,7 +281,7 @@ SCENARIOS = [("open_steps", "1. Открытие пациента"), ("steps", "
 SCENARIO_DEFAULTS = {"open_steps": DEFAULT_OPEN_STEPS, "steps": DEFAULT_STEPS, "close_steps": DEFAULT_CLOSE_STEPS}
 
 DEFAULT_CONFIG = {
-    "steps_rev": 4,
+    "steps_rev": 5,
     "root_folder": r"D:\20",
     # Снимки кладутся в подпапку пациента: {фио} — имя папки без даты рождения, {папка} — имя папки целиком
     "save_into_subfolder": False,  # по умолчанию — прямо в папку пациента, рядом с папкой «д»
@@ -346,7 +346,13 @@ def load_config():
                     if x.get("type") == "dblclick" and x.get("x") == 1765 and x.get("y") == 223:
                         x.update({"x": 230, "y": 112,
                                   "name": "12: вернуть 4 окна (двойной клик по заголовку «3D»)"})
-            cfg["steps_rev"] = 4
+            # 0.11: шаги 12–13 переписаны (лупа до 40 mm, крестик во всех окнах) — ставим их заново
+            if isinstance(st, list) and int(saved.get("steps_rev", 0)) < 5:
+                cut = next((i for i, x in enumerate(st) if str(x.get("name", "")).startswith("12:")), None)
+                if cut is not None:
+                    del st[cut:]
+                    st.extend(json.loads(json.dumps(STEPS_12_13)))
+            cfg["steps_rev"] = 5
             # 0.6: после открытия каждого снимка — проверка сетки и крестика
             st = cfg.get("steps")
             if isinstance(st, list) and not any(x.get("type") == "check_view" for x in st):
@@ -920,6 +926,35 @@ def warning_dialog():
     return body.size > 0 and 55 < float(np.median(body)) < 115 and float((np.abs(body - np.median(body)) < 6).mean()) > 0.8
 
 
+SCALE_DIGITS = {
+    "4": ["....#.", "...##.", "..#.#.", ".#..#.", "#...#.", "######", "....#.", "....#.", "....#."],
+    "8": [".####.", "#....#", "#....#", "#....#", ".####.", "#....#", "#....#", "#....#", ".####."],
+    "0": [".####.", "#....#", "#....#", "#....#", "#....#", "#....#", "#....#", "#....#", ".####."],
+}
+SCALE_POS = {"cor": (1011, 438), "sag": (1875, 438), "ax": (1011, 908)}
+
+
+def scale_label(pane="cor"):
+    """Читает две цифры масштаба («80 mm», «40 mm») в правом нижнем углу окна. Неизвестные цифры — «?»."""
+    x0, y0 = SCALE_POS[pane]
+    a = np.asarray(grab([x0 - 3, y0 - 3, x0 + 20, y0 + 13]).convert("L")) > 150
+    out = ""
+    for dx in (0, 7):
+        best, bs = "?", 0.0
+        for d, rows in SCALE_DIGITS.items():
+            t = np.array([[c == "#" for c in r] for r in rows])
+            for oy in range(0, 6):
+                for ox in range(0, 6):
+                    w = a[oy:oy + 9, ox + dx:ox + dx + 6]
+                    if w.shape != t.shape:
+                        continue
+                    sc = float((w == t).mean())
+                    if sc > bs:
+                        best, bs = d, sc
+        out += best if bs > 0.95 else "?"
+    return out
+
+
 def find_label(name, rect):
     """Ищет надпись (белый текст) в прямоугольнике экрана. Возвращает (x, y) левого верхнего угла и оценку."""
     tpl = np.array([[ch == "#" for ch in row] for row in LABEL_TPL[name]], dtype=float)
@@ -1179,7 +1214,7 @@ class Runner:
         if ax is None:
             self.log("  ВНИМАНИЕ: позвонки не найдены — оставляю центр как есть")
             return
-        a = max(-0.4, min(0.4, ax[0]))
+        a = max(-0.3, min(0.3, ax[0]))
         ty = lvl if lvl else max(ax[2] + 60, H * 0.5)
         ty = max(H * 0.35, min(H * 0.8, ty))
         tx = a * ty + ax[1] + float(st.get("anterior_offset", 8))
@@ -1254,15 +1289,46 @@ class Runner:
             self.log("  ВНИМАНИЕ: сетка не переключилась")
 
     def step_hide_cross_mpr(self, st):
-        pane = st.get("pane", "cor")
-        if mpr_lines_visible(pane):
-            self.log("  вижу перекрестие — нажимаю пробел")
-            pyautogui.hotkey("space")
-            self.sleep(1.5)
+        panes = st.get("panes") or [st.get("pane", "cor")]
+        ok = True
+        for pane in panes:
+            r = MPR_PANES[pane]
+            for _ in range(2):
+                if not mpr_lines_visible(pane):
+                    break
+                # окно становится активным, когда над ним мышь — пробел действует на него
+                self.hover(r[2] - 40, r[1] + 70, 0.5)
+                self.log(f"  вижу перекрестие в окне {pane} — нажимаю пробел")
+                pyautogui.hotkey("space")
+                self.sleep(1.2)
             if mpr_lines_visible(pane):
-                self.log("  ВНИМАНИЕ: перекрестие не убралось")
-                return
-        self.notify("on_check", None, True)
+                self.log(f"  ВНИМАНИЕ: перекрестие в окне {pane} не убралось")
+                ok = False
+        park = st.get("park", [100, 1045])
+        pyautogui.moveTo(park[0], park[1])
+        self.notify("on_check", None, ok)
+
+    def step_zoom40(self, st):
+        x, y = st.get("x", 623), st.get("y", 336)
+        if scale_label("cor") == "40":
+            return
+        for attempt in range(2):
+            if not button_pressed(278, 75):
+                pyautogui.click(278, 75)
+                self.sleep(0.8)
+            before = scale_label("cor")
+            for _ in range(st.get("max_clicks", 6)):
+                self.hover(x, y, 0.3)
+                pyautogui.click(int(x), int(y))
+                self.sleep(1.2)
+                lab = scale_label("cor")
+                if lab == "40":
+                    self.log("  масштаб 40 mm")
+                    return
+            if scale_label("cor") != before:
+                break
+            self.log("  масштаб не меняется — заново выбираю лупу")
+        self.log(f"  ВНИМАНИЕ: не вижу «40 mm» (сейчас: {scale_label('cor') or '?'})")
 
     def step_hide_cross_3d(self, st):
         rect = st.get("rect", [196, 104, 1340, 1036])
@@ -1613,6 +1679,10 @@ class App:
             l = tk.Label(lf, text=txt, fg=C["link"], bg=C["side"], font=(FONT, 9), cursor="hand2")
             l.pack(side="left", padx=(0, 12))
             l.bind("<Button-1>", lambda ev, f=fn: f())
+        rf = tk.Label(lf, text="↻ обновить", fg=C["link"], bg=C["side"], font=(FONT, 9), cursor="hand2")
+        rf.pack(side="right")
+        rf.bind("<Button-1>", lambda ev: self.refresh_all())
+        self.root.bind_all("<F5>", lambda ev: self.refresh_all())
 
         # --- кнопки (снизу)
         bf = tk.Frame(side, bg=C["side"])
@@ -1757,6 +1827,7 @@ class App:
     def preview_patient(self, d):
         if self.worker and self.worker.is_alive():
             return
+        self.cur_preview = d
         name, date = split_name(os.path.basename(d))
         tgt = target_folder(self.cfg, d)
         _, ndcm = dicom_info(self.cfg, d)
@@ -1870,6 +1941,16 @@ class App:
             self.cfg["root_folder"] = d
             save_config(self.cfg)
             self.refresh_patients()
+
+    def refresh_all(self):
+        """Кнопка «Обновить» / F5: заново прочитать папки и миниатюры (например, после удаления снимка)."""
+        if self.worker and self.worker.is_alive():
+            return
+        self.refresh_patients()
+        d = getattr(self, "cur_preview", None)
+        if d and os.path.isdir(d):
+            self.preview_patient(d)
+        self.log("Список и снимки обновлены")
 
     def refresh_patients(self):
         root = self.v_root_main.get().strip()
